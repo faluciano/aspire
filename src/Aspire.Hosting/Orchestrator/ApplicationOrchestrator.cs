@@ -1,7 +1,7 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
-#pragma warning disable ASPIRERESOURCELIFECYCLE001 // Dependency-wait filters, application-state sources, and start cancellation are experimental.
+#pragma warning disable ASPIRELIFECYCLE001 // Dependency-wait filters, application-state sources, and start cancellation are experimental.
 
 using System.Collections.Immutable;
 using System.Data;
@@ -961,6 +961,11 @@ internal sealed class ApplicationOrchestrator
         switch (pendingStartCancellation)
         {
             case PendingStartCancellation.Canceled:
+                return ResourceStartCancellationResult.Canceled;
+            case PendingStartCancellation.StopDeferred:
+                // The AppHost's startup is creating the instance's object without starting the instance, which can wait
+                // for parameter values, and stops the object once it exists. Nothing runs for the instance until then, and
+                // the Stop doesn't wait for those values.
                 return ResourceStartCancellationResult.Canceled;
             case PendingStartCancellation.Committed:
                 // A start past its commit resolves the instance's configuration before it creates the DCP object, and

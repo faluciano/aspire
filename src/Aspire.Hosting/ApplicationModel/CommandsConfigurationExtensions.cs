@@ -2,7 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 #pragma warning disable ASPIREPROJECTS001 // ProjectLaunchDefaultsAnnotation is experimental.
-#pragma warning disable ASPIRERESOURCELIFECYCLE001 // Lifecycle-command overrides and application-state sources are experimental.
+#pragma warning disable ASPIRELIFECYCLE001 // Lifecycle-command overrides and application-state sources are experimental.
 
 using System.Globalization;
 using System.Runtime.CompilerServices;
@@ -354,7 +354,29 @@ internal static class CommandsConfigurationExtensions
             || !IsWaitingForStartup(state));
 
         LogBuildInformation(mainLogger, buildOutput, "Stopping resource for rebuild...");
-        await Task.WhenAll(replicasToStop.Select(name => orchestrator.StopResourceAsync(name, cancellationToken))).ConfigureAwait(false);
+        var displayName = projectResource.GetResolvedDisplayResourceName(context.ResourceName);
+        ResourceStopResult[] stopResults;
+        try
+        {
+            stopResults = await Task.WhenAll(replicasToStop.Select(name => orchestrator.StopResourceAsync(name, cancellationToken))).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            return new ExecuteCommandResult { Success = false, Message = string.Format(CultureInfo.InvariantCulture, CommandStrings.ResourceStopTimedOut, displayName) };
+        }
+
+        // A replica whose start waits for parameter values wasn't stopped: building now would replace the binary under a
+        // replica that may still run, and restarting it would wait behind that start. Report what the resource waits for,
+        // as Stop and Restart do. Replicas that did stop stay stopped, as after a Restart that reports the same failure.
+        var unresolvedParameters = stopResults
+            .Where(static result => result.Status == ResourceStopStatus.WaitingForParameters)
+            .SelectMany(static result => result.UnresolvedParameters)
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        if (unresolvedParameters.Length > 0)
+        {
+            return CreateWaitingForParametersResult(displayName, unresolvedParameters);
+        }
 
         // Keep startup-waiting replicas unchanged: leaving Waiting would unblock dependency checks,
         // and replacing UnresolvedParameters would discard the state restored when the parameter resolves.

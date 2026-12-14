@@ -2,7 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 #pragma warning disable ASPIREPROJECTS001 // ProjectLaunchDefaultsAnnotation is experimental.
-#pragma warning disable ASPIRERESOURCELIFECYCLE001 // Lifecycle-command overrides and application-state sources are experimental.
+#pragma warning disable ASPIRELIFECYCLE001 // Lifecycle-command overrides and application-state sources are experimental.
 
 using Aspire.Dashboard.Model;
 using Aspire.Hosting.Resources;

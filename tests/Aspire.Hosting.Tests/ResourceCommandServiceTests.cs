@@ -13,7 +13,7 @@ using Microsoft.Extensions.Logging;
 namespace Aspire.Hosting.Tests;
 
 #pragma warning disable ASPIREINTERACTION001 // Type is for evaluation purposes only and is subject to change or removal in future updates.
-#pragma warning disable ASPIRERESOURCELIFECYCLE001 // Canceling a pending start is experimental.
+#pragma warning disable ASPIRELIFECYCLE001 // Canceling a pending start is experimental.
 
 [Trait("Partition", "2")]
 public class ResourceCommandServiceTests(ITestOutputHelper testOutputHelper)

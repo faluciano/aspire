@@ -32,7 +32,7 @@ namespace Aspire.Hosting.ApplicationModel;
 /// The name of the built-in command to replace, one of the lifecycle command names on <see cref="KnownResourceCommands"/>.
 /// </param>
 /// <param name="factory">The factory that receives the current command and returns the command to use instead.</param>
-[Experimental("ASPIRERESOURCELIFECYCLE001", UrlFormat = "https://aka.ms/aspire/diagnostics/{0}")]
+[Experimental("ASPIRELIFECYCLE001", UrlFormat = "https://aka.ms/aspire/diagnostics/{0}")]
 public sealed class ResourceLifecycleCommandOverrideAnnotation(
     string commandName,
     Func<ResourceCommandAnnotation, ResourceCommandAnnotation> factory) : IResourceAnnotation

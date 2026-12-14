@@ -70,6 +70,56 @@ internal sealed class DcpResourceWatcher : IConsoleLogsService, IAsyncDisposable
 
     internal ResourceSnapshotBuilder SnapshotBuilder => _snapshotBuilder;
 
+    /// <summary>
+    /// Publishes again what DCP last reported for the container or executable, so that it replaces a state that Aspire
+    /// published for the instance meanwhile, for example the Starting of a start that its caller canceled without
+    /// touching the object. Nothing is published if DCP hasn't reported the object yet: its first report is on its way.
+    /// </summary>
+    /// <param name="dcpResourceName">The DCP resource name of the instance.</param>
+    /// <param name="isCurrent">
+    /// Whether the report still applies, checked inside each state update that it makes; for example, it mustn't replace
+    /// the states of a start of the instance that began meanwhile.
+    /// </param>
+    internal Task RepublishLastObservationAsync(string dcpResourceName, Func<bool> isCurrent)
+    {
+        // Under the same lock as the watcher's own publications, so that a newer report that the watcher publishes
+        // concurrently can't be replaced by this one: the watcher records an object before it publishes it.
+        lock (_incarnationLock)
+        {
+            CustomResource? resource = _resourceState.ContainersMap.TryGetValue(dcpResourceName, out var container)
+                ? container
+                : _resourceState.ExecutablesMap.TryGetValue(dcpResourceName, out var executable) ? executable : null;
+            if (resource?.AppModelResourceName is not { } appModelResourceName ||
+                !_resourceState.ApplicationModel.TryGetValue(appModelResourceName, out var appModelResource))
+            {
+                return Task.CompletedTask;
+            }
+
+            Func<CustomResourceSnapshot, CustomResourceSnapshot> snapshotFactory = resource switch
+            {
+                Container c => s => _snapshotBuilder.ToSnapshot(c, s),
+                Executable e => s => _snapshotBuilder.ToSnapshot(e, s),
+                _ => throw new InvalidOperationException($"Unexpected resource type: {resource.Kind}")
+            };
+            var status = GetResourceStatus(resource);
+
+            // The previous state is the reported one: this isn't a change of what DCP reports, so it mustn't look like a
+            // transition, for example to a terminal state.
+            return _executorEvents.PublishAsync(new OnResourceChangedContext(
+                _shutdownToken,
+                DcpExecutor.GetResourceType(resource, appModelResource),
+                appModelResource,
+                dcpResourceName,
+                status,
+                PreviousState: status.State,
+                snapshotFactory)
+            {
+                IsOrchestratorObservation = true,
+                IsCurrent = isCurrent
+            });
+        }
+    }
+
     // Internal for testing.
     internal Task? GetLogStreamTask(string resourceName)
     {

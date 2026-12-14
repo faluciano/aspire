@@ -26,8 +26,10 @@ namespace Aspire.Hosting.ApplicationModel;
 /// <para>
 /// Otherwise, the returned state replaces the published state and its style, the exit code, the start and stop
 /// timestamps, and the process ID property. When the callback returns <see langword="null"/>, Aspire publishes the
-/// state that it last observed for the process or container. When the callback throws, or returns one of the states
-/// that it can't report, Aspire publishes that observed state instead and logs one warning for the instance.
+/// state that it last observed for the process or container, or, before it observed one, the state that the instance's
+/// updates set. When the callback throws, or returns one of the states that it can't report, Aspire publishes that state
+/// instead and logs one warning for the instance. Updates of the instance build on the values that Aspire would publish
+/// without the callback, not on the ones that the callback replaced.
 /// </para>
 /// <para>
 /// Readers of the published state, such as <c>WaitFor</c>, health checks, and the dashboard, follow the returned state,
@@ -48,7 +50,7 @@ namespace Aspire.Hosting.ApplicationModel;
 /// The callback that returns the application's state for an instance, or <see langword="null"/> to publish the state
 /// of the process or container.
 /// </param>
-[Experimental("ASPIRERESOURCELIFECYCLE001", UrlFormat = "https://aka.ms/aspire/diagnostics/{0}")]
+[Experimental("ASPIRELIFECYCLE001", UrlFormat = "https://aka.ms/aspire/diagnostics/{0}")]
 public sealed class ResourceApplicationStateAnnotation(
     Func<ResourceApplicationStateContext, ResourceApplicationState?> getApplicationState) : IResourceAnnotation
 {
@@ -66,7 +68,7 @@ public sealed class ResourceApplicationStateAnnotation(
 /// <remarks>
 /// This is an experimental feature and may change in future releases.
 /// </remarks>
-[Experimental("ASPIRERESOURCELIFECYCLE001", UrlFormat = "https://aka.ms/aspire/diagnostics/{0}")]
+[Experimental("ASPIRELIFECYCLE001", UrlFormat = "https://aka.ms/aspire/diagnostics/{0}")]
 public sealed class ResourceApplicationStateContext
 {
     /// <summary>
@@ -94,7 +96,7 @@ public sealed class ResourceApplicationStateContext
 /// This is an experimental feature and may change in future releases.
 /// </remarks>
 /// <param name="State">The state and its style, using the values of <see cref="KnownResourceStates"/> or a custom state.</param>
-[Experimental("ASPIRERESOURCELIFECYCLE001", UrlFormat = "https://aka.ms/aspire/diagnostics/{0}")]
+[Experimental("ASPIRELIFECYCLE001", UrlFormat = "https://aka.ms/aspire/diagnostics/{0}")]
 public sealed record ResourceApplicationState(ResourceStateSnapshot State)
 {
     /// <summary>

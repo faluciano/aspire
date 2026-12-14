@@ -69,10 +69,12 @@ await Aspire.Hosting.RemoteHost.RemoteHostServer.RunAsync(args, assemblies);
 ```
 
 During normal shutdown, the server stops accepting connections and waits for accepted
-client scopes to finish cleanup. Registered application hosts are stopped before any
-handle-owned objects are disposed, allowing hosted-service shutdown hooks to finish
-while the application's services are still available. The host's shutdown deadline
-still bounds the wait; unfinished cleanup and cleanup failures are reported in the logs.
+client scopes to finish cleanup. Registered application hosts are shut down before any
+other handle-owned objects are disposed, allowing hosted-service shutdown hooks to finish
+while the application's services are still available. A running application shuts down
+through its run, so its hooks run once, and it is disposed after the run returns. The
+host's shutdown deadline still bounds the stop; unfinished cleanup and cleanup failures
+are reported in the logs.
 
 ### CapabilityDispatcher
 

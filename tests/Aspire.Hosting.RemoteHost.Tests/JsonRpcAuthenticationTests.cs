@@ -245,7 +245,9 @@ public sealed class JsonRpcAuthenticationTests(ITestOutputHelper outputHelper)
         using var workspace = CreateSocketWorkspace();
         var service = new BlockingHostedService();
         await using var application = RemoteHostShutdownTestServices.CreateApplication(service);
-        await application.StartAsync(TestContext.Current.CancellationToken);
+        // As a guest's run, which the server's shutdown stops through the run.
+        var run = application.RunAsync(CancellationToken.None);
+        await service.Started.Task.DefaultTimeout();
         await using var server = await RemoteHostTestServer.StartAsync(workspace, existingDirectory: true, services =>
         {
             services.AddScoped(_ =>
@@ -271,6 +273,7 @@ public sealed class JsonRpcAuthenticationTests(ITestOutputHelper outputHelper)
             await stopping.DefaultTimeout();
         }
 
+        await run.DefaultTimeout();
         Assert.Equal(["started", "stopping", "stopped", "disposed"], service.Events.ToArray());
     }
 
@@ -331,8 +334,8 @@ public sealed class JsonRpcAuthenticationTests(ITestOutputHelper outputHelper)
 
         await runningApplication.DefaultTimeout();
         await Assert.ThrowsAnyAsync<ConnectionLostException>(() => request.DefaultTimeout());
-        var events = service.Events.ToArray();
-        Assert.True(Array.IndexOf(events, "stopped") < Array.IndexOf(events, "disposed"));
+        // The run stops the application once; the server's shutdown doesn't stop it a second time.
+        Assert.Equal(["started", "stopping", "stopped", "disposed"], service.Events.ToArray());
         Assert.True(service.Disposed.Task.IsCompletedSuccessfully);
     }
 
@@ -344,7 +347,9 @@ public sealed class JsonRpcAuthenticationTests(ITestOutputHelper outputHelper)
         var nextService = new BlockingHostedService();
         await using var firstApplication = RemoteHostShutdownTestServices.CreateApplication(firstService);
         await using var nextApplication = RemoteHostShutdownTestServices.CreateApplication(nextService);
-        await firstApplication.StartAsync(TestContext.Current.CancellationToken);
+        var firstRun = firstApplication.RunAsync(CancellationToken.None);
+        await firstService.Started.Task.DefaultTimeout();
+        Task? nextRun = null;
         var applications = new[] { firstApplication, nextApplication };
         var scopeIndex = -1;
         await using var server = await RemoteHostTestServer.StartAsync(workspace, existingDirectory: true, services =>
@@ -367,9 +372,11 @@ public sealed class JsonRpcAuthenticationTests(ITestOutputHelper outputHelper)
             Assert.False(server.ExecuteTask.IsCompleted);
             firstService.ReleaseStopping.TrySetResult();
             await firstService.Disposed.Task.DefaultTimeout();
+            await firstRun.DefaultTimeout();
             Assert.Equal(["started", "stopping", "stopped", "disposed"], firstService.Events.ToArray());
 
-            await nextApplication.StartAsync(TestContext.Current.CancellationToken);
+            nextRun = nextApplication.RunAsync(CancellationToken.None);
+            await nextService.Started.Task.DefaultTimeout();
             await using var nextClient = await server.ConnectAsync();
             Assert.Equal("pong", await nextClient.InvokeAsync<string>("ping"));
             Assert.False(nextService.Disposed.Task.IsCompleted);
@@ -382,6 +389,7 @@ public sealed class JsonRpcAuthenticationTests(ITestOutputHelper outputHelper)
         }
 
         await nextService.Disposed.Task.DefaultTimeout();
+        await nextRun!.DefaultTimeout();
         Assert.Equal(["started", "stopping", "stopped", "disposed"], nextService.Events.ToArray());
         Assert.False(server.ExecuteTask.IsCompleted);
     }

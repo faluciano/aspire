@@ -71,6 +71,10 @@ public class DistributedApplication : IHost, IAsyncDisposable
     private ResourceCommandService? _resourceCommands;
     private LocaleOverrideContext? _localeOverrideContext;
     private readonly DistributedApplicationModel _model;
+    // Set while RunAsync runs, and completed when it returns; see DisposeAsync.
+    private TaskCompletionSource? _runCompletion;
+    // Whether the run in progress reached the point where it stops the host when the application shuts down.
+    private volatile bool _runStopsHost;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="DistributedApplication"/> class.
@@ -427,6 +431,10 @@ public class DistributedApplication : IHost, IAsyncDisposable
     /// Refer to the <see href="https://aka.ms/aspire/testing" >Aspire testing page</see> for more information
     /// on how to use Aspire APIs for functional an integrating testing.
     /// </para>
+    /// <para>
+    /// Unlike <see cref="DisposeAsync"/>, this method doesn't shut down a <see cref="RunAsync"/> that is in progress; it
+    /// disposes the host right away.
+    /// </para>
     /// </remarks>
     public virtual void Dispose()
     {
@@ -459,10 +467,42 @@ public class DistributedApplication : IHost, IAsyncDisposable
     /// Refer to the <see href="https://aka.ms/aspire/testing" >Aspire testing page</see> for more information
     /// on how to use Aspire APIs for functional an integrating testing.
     /// </para>
+    /// <para>
+    /// If <see cref="RunAsync"/> is in progress, for example when the application's owner disposes it while the
+    /// application runs, the application is shut down first: <see cref="RunAsync"/> is asked to stop the application, as
+    /// when shutdown is triggered, and the host is disposed after <see cref="RunAsync"/> returns. The host's
+    /// <see cref="HostOptions.ShutdownTimeout"/> bounds the stop of its hosted services.
+    /// </para>
     /// </remarks>
-    public virtual ValueTask DisposeAsync()
+    public virtual async ValueTask DisposeAsync()
     {
-        return ((IAsyncDisposable)_host).DisposeAsync();
+        try
+        {
+            if (Volatile.Read(ref _runCompletion) is { } runCompletion)
+            {
+                await ShutDownRunAsync(runCompletion.Task).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            await ((IAsyncDisposable)_host).DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private async Task ShutDownRunAsync(Task runCompleted)
+    {
+        // RunAsync stops the host when the application stops, so stopping the host here as well would run the hosted
+        // services' shutdown concurrently with that stop, and disposing the host before RunAsync returns would dispose
+        // services that the stop still uses. Ask the run to stop the application, and wait for it.
+        _host.Services.GetRequiredService<IHostApplicationLifetime>().StopApplication();
+        await runCompleted.ConfigureAwait(false);
+
+        // A shutdown that's requested while RunAsync starts the host aborts the start, and RunAsync then returns without
+        // stopping the host, whose hosted services may have started. Stop them once.
+        if (!_runStopsHost)
+        {
+            await StopAsync(CancellationToken.None).ConfigureAwait(false);
+        }
     }
 
     /// <inheritdoc cref="IHost.StartAsync" />
@@ -541,6 +581,24 @@ public class DistributedApplication : IHost, IAsyncDisposable
     [AspireExport("run", RunSyncOnBackgroundThread = true)]
     public virtual async Task RunAsync(CancellationToken cancellationToken = default)
     {
+        // Record the run before anything awaits, so that a DisposeAsync that comes at any point of it shuts it down
+        // through the run, instead of disposing the host under it.
+        var runCompletion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _runStopsHost = false;
+        Volatile.Write(ref _runCompletion, runCompletion);
+        try
+        {
+            await RunCoreAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref _runCompletion, null, runCompletion);
+            runCompletion.TrySetResult();
+        }
+    }
+
+    private async Task RunCoreAsync(CancellationToken cancellationToken)
+    {
         ProfilingTelemetry.EnsureInitialized(_host.Services);
         var configuration = _host.Services.GetRequiredService<IConfiguration>();
         ProfilingTelemetry.RecordAppHostStartupEvent(ProfilingTelemetry.Events.AppHostRunAsyncEntered, configuration);
@@ -575,6 +633,8 @@ public class DistributedApplication : IHost, IAsyncDisposable
                 }
             }
 
+            // WaitForShutdownAsync stops the host once the application stops.
+            _runStopsHost = true;
             await _host.WaitForShutdownAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (lifetime.ApplicationStopping.IsCancellationRequested)

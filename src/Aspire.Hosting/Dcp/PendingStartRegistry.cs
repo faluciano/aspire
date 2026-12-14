@@ -18,6 +18,13 @@ internal enum PendingStartCancellation
     /// still pending were canceled; stopping the instance stops what's running.
     /// </summary>
     Committed,
+
+    /// <summary>
+    /// The AppHost's startup is creating the instance's object without starting the instance (<c>Spec.Start = false</c>),
+    /// which can wait for parameter values. The startup stops the object once it exists, unless a start of the instance
+    /// begins first. Any starts still pending were canceled.
+    /// </summary>
+    StopDeferred,
 }
 
 /// <summary>
@@ -66,6 +73,10 @@ internal sealed class PendingStartRegistry
     private readonly HashSet<string> _awaitingStartup = new(StringComparers.ResourceName);
     // Instances whose start by the AppHost's startup a Stop canceled before the startup began it.
     private readonly HashSet<string> _canceledBeforeStartup = new(StringComparers.ResourceName);
+    // Instances whose object the AppHost's startup is creating without starting the instance (Spec.Start = false).
+    private readonly HashSet<string> _creatingObject = new(StringComparers.ResourceName);
+    // Instances that a Stop asked to stop while the startup created their object, and that no start began since.
+    private readonly HashSet<string> _stopOnceCreated = new(StringComparers.ResourceName);
 
     /// <summary>
     /// Records the instances that the AppHost's startup will start. They're visible, and can be stopped, before the
@@ -131,8 +142,10 @@ internal sealed class PendingStartRegistry
                 }
                 else
                 {
-                    // A Start supersedes a Stop that came before the startup began the instance's start.
+                    // A Start supersedes a Stop that came before the startup began the instance's start, or while the
+                    // startup created its object.
                     _canceledBeforeStartup.Remove(member.Name);
+                    _stopOnceCreated.Remove(member.Name);
                 }
 
                 if (!member.Canceled)
@@ -182,6 +195,15 @@ internal sealed class PendingStartRegistry
                 _canceledBeforeStartup.Add(dcpResourceName);
             }
 
+            // The startup is creating the instance's object without starting it, and the creation can wait for parameter
+            // values. DCP can find a workload for the object once it exists, such as a persistent container that an
+            // earlier run of the AppHost left running, so the startup stops the object then (see ObjectCreated).
+            var creatingObject = _creatingObject.Contains(dcpResourceName);
+            if (creatingObject)
+            {
+                _stopOnceCreated.Add(dcpResourceName);
+            }
+
             if (!_pending.TryGetValue(dcpResourceName, out var members) || members.Count == 0)
             {
                 if (awaitingStartup)
@@ -190,15 +212,18 @@ internal sealed class PendingStartRegistry
                     return PendingStartCancellation.Canceled;
                 }
 
-                return PendingStartCancellation.None;
+                return creatingObject ? PendingStartCancellation.StopDeferred : PendingStartCancellation.None;
             }
 
             // A start that reached DCP created or started the instance's object, and a queued start (for example, a Start
             // command waiting for the AppHost's startup of the instance) would replace it, but hasn't begun to delete it
             // yet. The same goes for a start of an object that the Stop stops anyway. Cancel the queued starts; the caller
             // stops what's running. What DCP reports then determines the instance's state, not the canceled starts.
+            // The caller decided stopsObject without the lock, and a start that replaces the object may have deleted it
+            // since, so the object must still be there: the caller's Stop then finds nothing to stop.
             var replacing = _deleting.Contains(dcpResourceName);
-            var committed = (stopsObject || _launched.Contains(dcpResourceName)) && !replacing;
+            var stopsExistingObject = stopsObject && _withObject.Contains(dcpResourceName);
+            var committed = (stopsExistingObject || _launched.Contains(dcpResourceName)) && !replacing;
             var groups = new List<PendingStartGroup>();
             foreach (var member in members.Where(member => !member.Committed))
             {
@@ -265,13 +290,42 @@ internal sealed class PendingStartRegistry
         }
     }
 
+    /// <summary>
+    /// Records that the AppHost's startup begins to create the instance's object without starting the instance
+    /// (<c>Spec.Start = false</c>). A Stop until <see cref="ObjectCreated"/> or <see cref="EndObjectCreation"/> asks the
+    /// startup to stop the object once it exists.
+    /// </summary>
+    public void BeginObjectCreation(string dcpResourceName)
+    {
+        lock (_lock)
+        {
+            _creatingObject.Add(dcpResourceName);
+        }
+    }
+
+    /// <summary>Records that the startup's creation of the instance's object ended, whether or not it created it.</summary>
+    public void EndObjectCreation(string dcpResourceName)
+    {
+        lock (_lock)
+        {
+            _creatingObject.Remove(dcpResourceName);
+            _stopOnceCreated.Remove(dcpResourceName);
+        }
+    }
+
     /// <summary>Records a DCP object that was created without starting the instance (<c>Spec.Start = false</c>).</summary>
-    public void ObjectCreated(string dcpResourceName)
+    /// <returns>
+    /// <see langword="true"/> if a Stop came while the startup created the object, and no start of the instance began
+    /// since: the caller stops the object.
+    /// </returns>
+    public bool ObjectCreated(string dcpResourceName)
     {
         lock (_lock)
         {
             _withObject.Add(dcpResourceName);
             _stopped.Remove(dcpResourceName);
+            _creatingObject.Remove(dcpResourceName);
+            return _stopOnceCreated.Remove(dcpResourceName);
         }
     }
 
@@ -361,13 +415,24 @@ internal sealed class PendingStartRegistry
     /// instance's state: another start of it reached DCP meanwhile or is still in progress, another start took the
     /// instance's lock after this one began or took it (that start may have ended without reaching DCP, for example by
     /// failing), an object that an earlier start launched still exists (the canceled start didn't delete it, or its
-    /// deletion failed), or the Stop that canceled the start found the instance running.
+    /// deletion failed), the Stop that canceled the start found the instance running, or the instance keeps an object that
+    /// the AppHost created without starting it and no Stop stopped.
     /// </summary>
     /// <returns><see langword="true"/> if the instance didn't start.</returns>
-    internal bool TryEndCanceled(PendingStartGroup.Member member)
+    internal bool TryEndCanceled(PendingStartGroup.Member member) => TryEndCanceled(member, out _);
+
+    /// <inheritdoc cref="TryEndCanceled(PendingStartGroup.Member)"/>
+    /// <param name="member">The canceled start.</param>
+    /// <param name="leftToObject">
+    /// Set when only the object that the AppHost created without starting the instance determines its state: the caller
+    /// then publishes what DCP last reported for that object, which replaces the states that the canceled start published.
+    /// </param>
+    internal bool TryEndCanceled(PendingStartGroup.Member member, out bool leftToObject)
     {
         lock (_lock)
         {
+            leftToObject = false;
+
             // For example, a Start command whose caller gave up while it waited behind another start of the instance.
             if (member.Superseded || HasActiveStart(member.Name, except: member) || _launched.Contains(member.Name) ||
                 _commits.GetValueOrDefault(member.Name) != member.CommitsSeen ||
@@ -375,8 +440,36 @@ internal sealed class PendingStartRegistry
             {
                 return false;
             }
+
+            // An explicit-start persistent resource keeps the object that the AppHost created without starting it (see
+            // ObjectCreated), and DCP may have found its workload already running, for example a container that an earlier
+            // run of the AppHost left behind. A start that its caller canceled leaves that object as it was, so what DCP
+            // reports for the object determines the instance's state, not the canceled start. A stopped object can't
+            // run, and a start would replace it.
+            if (_withObject.Contains(member.Name) && !_stopped.Contains(member.Name))
+            {
+                leftToObject = true;
+                return false;
+            }
+
             _canceled.Add(member.Name);
             return true;
+        }
+    }
+
+    /// <summary>
+    /// Whether the state of the instance whose start <paramref name="member"/> ended is still left to the object that the
+    /// AppHost created without starting the instance (see <see cref="TryEndCanceled(PendingStartGroup.Member, out bool)"/>):
+    /// no start of it began, reached DCP, or took its lock since, and no Stop stopped the object.
+    /// </summary>
+    internal bool IsLeftToObject(PendingStartGroup.Member member)
+    {
+        lock (_lock)
+        {
+            return !HasActiveStart(member.Name, except: member) &&
+                _commits.GetValueOrDefault(member.Name) == member.CommitsSeen &&
+                _lockAcquisitions.GetValueOrDefault(member.Name) == member.LockAcquisitionsSeen &&
+                _withObject.Contains(member.Name) && !_stopped.Contains(member.Name);
         }
     }
 
@@ -521,6 +614,13 @@ internal sealed class PendingStartGroup : IDisposable
     /// </summary>
     /// <returns><see langword="false"/> if another start of the instance reached DCP meanwhile and determines its state.</returns>
     public bool TryEndCanceled(string dcpResourceName) => _registry.TryEndCanceled(GetMember(dcpResourceName));
+
+    /// <inheritdoc cref="PendingStartRegistry.TryEndCanceled(Member, out bool)"/>
+    public bool TryEndCanceled(string dcpResourceName, out bool leftToObject) =>
+        _registry.TryEndCanceled(GetMember(dcpResourceName), out leftToObject);
+
+    /// <inheritdoc cref="PendingStartRegistry.IsLeftToObject(Member)"/>
+    public bool IsLeftToObject(string dcpResourceName) => _registry.IsLeftToObject(GetMember(dcpResourceName));
 
     /// <summary>
     /// Records that the start of <paramref name="dcpResourceName"/> holds the instance's lock, so the object that it

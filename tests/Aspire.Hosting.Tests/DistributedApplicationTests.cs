@@ -27,6 +27,7 @@ using k8s.Models;
 using Microsoft.AspNetCore.InternalTesting;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -52,6 +53,46 @@ public class DistributedApplicationTests
     public DistributedApplicationTests(ITestOutputHelper testOutputHelper)
     {
         _testOutputHelper = testOutputHelper;
+    }
+
+    [Fact]
+    public async Task DisposingAnApplicationThatRunsShutsItDownThroughTheRunOnce()
+    {
+        // The owner of a running application, such as the remote AppHost host, disposes it while RunAsync waits for
+        // shutdown. Stopping the host as well as RunAsync would run the hosted services' shutdown twice, and disposing it
+        // before RunAsync returns would dispose services that the shutdown still uses.
+        var service = new RecordingHostedService { BlockStopping = true };
+        var app = CreateApplicationWithHostedServices(service);
+
+        var run = app.RunAsync(TestContext.Current.CancellationToken);
+        await service.Started.Task.DefaultTimeout();
+        var disposal = app.DisposeAsync().AsTask();
+        await service.Stopping.Task.DefaultTimeout();
+        Assert.False(disposal.IsCompleted);
+        Assert.False(run.IsCompleted);
+
+        service.ReleaseStopping.SetResult();
+        await run.DefaultTimeout();
+        await disposal.DefaultTimeout();
+
+        Assert.Equal(["start", "stop", "dispose"], service.Events);
+    }
+
+    [Fact]
+    public async Task DisposingAnApplicationWhileItsRunStartsTheHostStopsTheStartedServicesOnce()
+    {
+        // A shutdown that's requested while RunAsync starts the host aborts the start, and RunAsync returns without
+        // stopping the host. The services that started are stopped before the host is disposed.
+        var started = new RecordingHostedService();
+        var blocked = new RecordingHostedService { BlockStart = true };
+        var app = CreateApplicationWithHostedServices(started, blocked);
+
+        var run = app.RunAsync(TestContext.Current.CancellationToken);
+        await blocked.Starting.Task.DefaultTimeout();
+        await app.DisposeAsync().AsTask().DefaultTimeout();
+        await run.DefaultTimeout();
+
+        Assert.Equal(["start", "stop", "dispose"], started.Events);
     }
 
     [Fact]
@@ -2544,5 +2585,64 @@ public class DistributedApplicationTests
         return new ConfigurationBuilder()
             .AddInMemoryCollection(values.Select(value => new KeyValuePair<string, string?>(value.Key, value.Value)))
             .Build();
+    }
+
+    private static DistributedApplication CreateApplicationWithHostedServices(params RecordingHostedService[] services)
+    {
+        // Inspect mode runs the host without the startup hooks that would start DCP and the dashboard.
+        var builder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
+        {
+            Args = ["AppHost:Operation=inspect"],
+            DisableDashboard = true
+        });
+        builder.Services.RemoveAll<IHostedService>();
+        foreach (var service in services)
+        {
+            // A factory registration, so that the container owns and disposes the service.
+            builder.Services.AddSingleton<IHostedService>(_ => service);
+        }
+
+        return builder.Build();
+    }
+
+    private sealed class RecordingHostedService : IHostedService, IAsyncDisposable
+    {
+        private readonly ConcurrentQueue<string> _events = new();
+
+        public bool BlockStart { get; init; }
+        public bool BlockStopping { get; init; }
+        public string[] Events => [.. _events];
+        public TaskCompletionSource Starting { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Stopping { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseStopping { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async Task StartAsync(CancellationToken cancellationToken)
+        {
+            Starting.TrySetResult();
+            if (BlockStart)
+            {
+                await Task.Delay(Timeout.Infinite, cancellationToken);
+            }
+
+            _events.Enqueue("start");
+            Started.TrySetResult();
+        }
+
+        public async Task StopAsync(CancellationToken cancellationToken)
+        {
+            _events.Enqueue("stop");
+            Stopping.TrySetResult();
+            if (BlockStopping)
+            {
+                await ReleaseStopping.Task.WaitAsync(cancellationToken);
+            }
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            _events.Enqueue("dispose");
+            return ValueTask.CompletedTask;
+        }
     }
 }

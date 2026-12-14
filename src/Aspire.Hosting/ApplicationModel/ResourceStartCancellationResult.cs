@@ -12,13 +12,14 @@ namespace Aspire.Hosting.ApplicationModel;
 /// <remarks>
 /// This is an experimental feature and may change in future releases.
 /// </remarks>
-[Experimental("ASPIRERESOURCELIFECYCLE001", UrlFormat = "https://aka.ms/aspire/diagnostics/{0}")]
+[Experimental("ASPIRELIFECYCLE001", UrlFormat = "https://aka.ms/aspire/diagnostics/{0}")]
 public enum ResourceStartCancellationStatus
 {
     /// <summary>
     /// A start of the instance was canceled before the instance was launched, for example while it waited for its
-    /// dependencies. The instance is <see cref="KnownResourceStates.NotStarted"/>, unless a start of it that began after
-    /// the cancellation determines its state.
+    /// dependencies, or Aspire was creating the instance without starting it, and stops it once it's created. The instance
+    /// is <see cref="KnownResourceStates.NotStarted"/>, unless a start of it that began after the cancellation determines
+    /// its state.
     /// </summary>
     Canceled,
 
@@ -48,7 +49,7 @@ public enum ResourceStartCancellationStatus
 /// <remarks>
 /// This is an experimental feature and may change in future releases.
 /// </remarks>
-[Experimental("ASPIRERESOURCELIFECYCLE001", UrlFormat = "https://aka.ms/aspire/diagnostics/{0}")]
+[Experimental("ASPIRELIFECYCLE001", UrlFormat = "https://aka.ms/aspire/diagnostics/{0}")]
 public sealed class ResourceStartCancellationResult
 {
     private ResourceStartCancellationResult(ResourceStartCancellationStatus status, IReadOnlyList<string> unresolvedParameters)

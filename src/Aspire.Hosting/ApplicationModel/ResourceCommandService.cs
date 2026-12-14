@@ -197,7 +197,7 @@ public class ResourceCommandService
     /// This is an experimental feature and may change in future releases.
     /// </para>
     /// </remarks>
-    [Experimental("ASPIRERESOURCELIFECYCLE001", UrlFormat = "https://aka.ms/aspire/diagnostics/{0}")]
+    [Experimental("ASPIRELIFECYCLE001", UrlFormat = "https://aka.ms/aspire/diagnostics/{0}")]
     public async Task<ResourceStartCancellationResult> CancelPendingStartAsync(string resourceId, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(resourceId);

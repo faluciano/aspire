@@ -978,8 +978,23 @@ internal sealed class DcpExecutor : IDcpExecutor, IDcpObjectFactory, IAsyncDispo
                 {
                     // Once the object exists without starting the instance, a Stop acts on it, for example on a persistent
                     // container that DCP found already running. Until then (creation can wait for parameter values) DCP
-                    // knows nothing to stop, and a Stop only cancels the starts that wait for the creation.
-                    await CreateReplicaAsync(er, () => _pendingStarts.ObjectCreated(er.DcpResourceName)).ConfigureAwait(false);
+                    // knows nothing to stop, so a Stop cancels the starts that wait for the creation and asks this
+                    // creation to stop the object once it exists.
+                    var stopOnceCreated = false;
+                    _pendingStarts.BeginObjectCreation(er.DcpResourceName);
+                    try
+                    {
+                        await CreateReplicaAsync(er, () => stopOnceCreated = _pendingStarts.ObjectCreated(er.DcpResourceName)).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        _pendingStarts.EndObjectCreation(er.DcpResourceName);
+                    }
+
+                    if (stopOnceCreated)
+                    {
+                        await StopObjectStoppedDuringCreationAsync(er).ConfigureAwait(false);
+                    }
                 }
 
                 return;
@@ -995,6 +1010,14 @@ internal sealed class DcpExecutor : IDcpExecutor, IDcpObjectFactory, IAsyncDispo
             }
             try
             {
+                // A Stop before the startup began canceled these replicas' start in advance and reported them NotStarted,
+                // but the snapshots published above replaced that state. Report it again; a sibling's dependency failure
+                // below would otherwise leave such a replica without a state.
+                foreach (var replica in replicas.Where(r => pending.IsCanceled(r.DcpResourceName)))
+                {
+                    await PublishStartCanceledAsync(replica).ConfigureAwait(false);
+                }
+
                 pending.Token.ThrowIfCancellationRequested();
                 await PublishConnectionStringAvailableEventAsync(modelResource, pending.Token).ConfigureAwait(false);
 
@@ -1055,6 +1078,13 @@ internal sealed class DcpExecutor : IDcpExecutor, IDcpObjectFactory, IAsyncDispo
                 {
                     await _executorEvents.PublishAsync(new OnResourceFailedToStartContext(cancellationToken, resourceType, modelResource, er.DcpResourceName)).ConfigureAwait(false);
                 }
+
+                // The startup's initial snapshot replaced the NotStarted state of a replica that a Stop canceled before
+                // the startup began it; a failure before the replicas' commit doesn't report it again otherwise.
+                foreach (var er in canceled)
+                {
+                    await PublishStartCanceledAsync(er).ConfigureAwait(false);
+                }
             }
         }
         finally
@@ -1107,6 +1137,28 @@ internal sealed class DcpExecutor : IDcpExecutor, IDcpObjectFactory, IAsyncDispo
             {
                 resourceLogger.LogError(ex, "Failed to create resource {ResourceName}", er.ModelResource.Name);
                 await _executorEvents.PublishAsync(new OnResourceFailedToStartContext(cancellationToken, resourceType, er.ModelResource, er.DcpResource.Metadata.Name)).ConfigureAwait(false);
+            }
+        }
+
+        // A Stop came while the startup created the object (see PendingStartRegistry.BeginObjectCreation). The startup
+        // holds the instance's lock, which the Stop's own path takes, so stop the object here.
+        async Task StopObjectStoppedDuringCreationAsync(RenderedModelResource<TDcpResource> er)
+        {
+            var instanceLogger = _loggerService.GetLogger(er.DcpResourceName);
+            try
+            {
+                if (await StopDcpObjectAsync(er, cancellationToken).ConfigureAwait(false) is null)
+                {
+                    instanceLogger.LogError("The resource was stopped while it was being created, but stopping it once it was created failed.");
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                instanceLogger.LogError(ex, "The resource was stopped while it was being created, but stopping it once it was created failed.");
             }
         }
     }
@@ -1178,7 +1230,7 @@ internal sealed class DcpExecutor : IDcpExecutor, IDcpObjectFactory, IAsyncDispo
         _logger.LogDebug("Stopping resource '{ResourceName}'...", resourceReference.DcpResourceName);
         var appResource = (IAppResource)resourceReference;
         bool stopped = false;
-        var stoppedBeforeLaunch = false;
+        DcpStopOutcome? outcome = null;
 
         using var activity = ProfilingTelemetry.StartResourceStop(_configuration, resourceReference.ModelResource, appResource.DcpResourceKind, appResource.DcpResourceName);
         try
@@ -1195,66 +1247,8 @@ internal sealed class DcpExecutor : IDcpExecutor, IDcpObjectFactory, IAsyncDispo
                 return DcpStopOutcome.NotFound;
             }
 
-            // DCP decides what the stop does. For an object that the AppHost created without starting it, DCP stops a
-            // workload that it found running, such as a persistent container, also one that it finds only after the
-            // stop; if it has launched nothing, it reports no state, and never a terminal one, so the stop is done (see
-            // DcpModelUtilities.IsStoppedBeforeLaunch).
-            stopped = await DeleteResourceRetryPipeline.ExecuteAsync(async (resourceName, attemptCancellationToken) =>
-            {
-                V1Patch patch;
-                switch (appResource.DcpResource)
-                {
-                    case Container c:
-                        patch = CreatePatch(c, obj => obj.Spec.Stop = true);
-                        await _kubernetesService.PatchAsync(c, patch, attemptCancellationToken).ConfigureAwait(false);
-                        _pendingStarts.ObjectStopped(resourceReference.DcpResourceName);
-                        var cu = await _kubernetesService.GetAsync<Container>(c.Metadata.Name, cancellationToken: attemptCancellationToken).ConfigureAwait(false);
-                        // DCP reports FailedToStart (terminal) when the stop arrives before the container was launched.
-                        if (cu.Status?.State is ContainerState.Exited or ContainerState.FailedToStart)
-                        {
-                            _logger.LogDebug("Container '{ResourceName}' was stopped.", resourceReference.DcpResourceName);
-                            return true;
-                        }
-                        else if (DcpModelUtilities.IsStoppedBeforeLaunch(cu))
-                        {
-                            _logger.LogDebug("Container '{ResourceName}' was stopped before it was launched.", resourceReference.DcpResourceName);
-                            stoppedBeforeLaunch = true;
-                            return true;
-                        }
-                        else
-                        {
-                            _logger.LogDebug("Container '{ResourceName}' is still running; trying again to stop it...", resourceReference.DcpResourceName);
-                            return false;
-                        }
-
-                    case Executable e:
-                        patch = CreatePatch(e, obj => obj.Spec.Stop = true);
-                        await _kubernetesService.PatchAsync(e, patch, attemptCancellationToken).ConfigureAwait(false);
-                        _pendingStarts.ObjectStopped(resourceReference.DcpResourceName);
-                        var eu = await _kubernetesService.GetAsync<Executable>(e.Metadata.Name, cancellationToken: attemptCancellationToken).ConfigureAwait(false);
-                        // DCP reports FailedToStart (terminal) when the stop arrives before the process was launched,
-                        // e.g. when a resource is stopped right after a restart re-created it.
-                        if (eu.Status?.State is ExecutableState.Finished or ExecutableState.Terminated or ExecutableState.FailedToStart)
-                        {
-                            _logger.LogDebug("Executable '{ResourceName}' was stopped.", resourceReference.DcpResourceName);
-                            return true;
-                        }
-                        else if (DcpModelUtilities.IsStoppedBeforeLaunch(eu))
-                        {
-                            _logger.LogDebug("Executable '{ResourceName}' was stopped before it was launched.", resourceReference.DcpResourceName);
-                            stoppedBeforeLaunch = true;
-                            return true;
-                        }
-                        else
-                        {
-                            _logger.LogDebug("Executable '{ResourceName}' is still running; trying again to stop it...", resourceReference.DcpResourceName);
-                            return false;
-                        }
-
-                    default:
-                        throw new InvalidOperationException($"Unexpected resource type: {appResource.DcpResourceKind}");
-                }
-            }, resourceReference.DcpResourceName, cancellationToken).ConfigureAwait(false);
+            outcome = await StopDcpObjectAsync(appResource, cancellationToken).ConfigureAwait(false);
+            stopped = outcome is not null;
         }
         catch (Exception ex)
         {
@@ -1266,9 +1260,83 @@ internal sealed class DcpExecutor : IDcpExecutor, IDcpObjectFactory, IAsyncDispo
             activity.SetResourceStopped(stopped);
         }
 
+        return outcome ?? throw new InvalidOperationException($"Failed to stop resource '{resourceReference.DcpResourceName}'.");
+    }
+
+    /// <summary>
+    /// Sets <c>Spec.Stop</c> on the instance's DCP object and waits until DCP reports that the object stopped. The caller
+    /// holds the instance's lock.
+    /// </summary>
+    /// <returns><see langword="null"/> if DCP still reported the object running when the retries ran out.</returns>
+    private async Task<DcpStopOutcome?> StopDcpObjectAsync(IAppResource appResource, CancellationToken cancellationToken)
+    {
+        var dcpResourceName = appResource.DcpResourceName;
+        var stoppedBeforeLaunch = false;
+
+        // DCP decides what the stop does. For an object that the AppHost created without starting it, DCP stops a
+        // workload that it found running, such as a persistent container, also one that it finds only after the
+        // stop; if it has launched nothing, it reports no state, and never a terminal one, so the stop is done (see
+        // DcpModelUtilities.IsStoppedBeforeLaunch).
+        var stopped = await DeleteResourceRetryPipeline.ExecuteAsync(async (resourceName, attemptCancellationToken) =>
+        {
+            V1Patch patch;
+            switch (appResource.DcpResource)
+            {
+                case Container c:
+                    patch = CreatePatch(c, obj => obj.Spec.Stop = true);
+                    await _kubernetesService.PatchAsync(c, patch, attemptCancellationToken).ConfigureAwait(false);
+                    _pendingStarts.ObjectStopped(dcpResourceName);
+                    var cu = await _kubernetesService.GetAsync<Container>(c.Metadata.Name, cancellationToken: attemptCancellationToken).ConfigureAwait(false);
+                    // DCP reports FailedToStart (terminal) when the stop arrives before the container was launched.
+                    if (cu.Status?.State is ContainerState.Exited or ContainerState.FailedToStart)
+                    {
+                        _logger.LogDebug("Container '{ResourceName}' was stopped.", dcpResourceName);
+                        return true;
+                    }
+                    else if (DcpModelUtilities.IsStoppedBeforeLaunch(cu))
+                    {
+                        _logger.LogDebug("Container '{ResourceName}' was stopped before it was launched.", dcpResourceName);
+                        stoppedBeforeLaunch = true;
+                        return true;
+                    }
+                    else
+                    {
+                        _logger.LogDebug("Container '{ResourceName}' is still running; trying again to stop it...", dcpResourceName);
+                        return false;
+                    }
+
+                case Executable e:
+                    patch = CreatePatch(e, obj => obj.Spec.Stop = true);
+                    await _kubernetesService.PatchAsync(e, patch, attemptCancellationToken).ConfigureAwait(false);
+                    _pendingStarts.ObjectStopped(dcpResourceName);
+                    var eu = await _kubernetesService.GetAsync<Executable>(e.Metadata.Name, cancellationToken: attemptCancellationToken).ConfigureAwait(false);
+                    // DCP reports FailedToStart (terminal) when the stop arrives before the process was launched,
+                    // e.g. when a resource is stopped right after a restart re-created it.
+                    if (eu.Status?.State is ExecutableState.Finished or ExecutableState.Terminated or ExecutableState.FailedToStart)
+                    {
+                        _logger.LogDebug("Executable '{ResourceName}' was stopped.", dcpResourceName);
+                        return true;
+                    }
+                    else if (DcpModelUtilities.IsStoppedBeforeLaunch(eu))
+                    {
+                        _logger.LogDebug("Executable '{ResourceName}' was stopped before it was launched.", dcpResourceName);
+                        stoppedBeforeLaunch = true;
+                        return true;
+                    }
+                    else
+                    {
+                        _logger.LogDebug("Executable '{ResourceName}' is still running; trying again to stop it...", dcpResourceName);
+                        return false;
+                    }
+
+                default:
+                    throw new InvalidOperationException($"Unexpected resource type: {appResource.DcpResourceKind}");
+            }
+        }, dcpResourceName, cancellationToken).ConfigureAwait(false);
+
         if (!stopped)
         {
-            throw new InvalidOperationException($"Failed to stop resource '{resourceReference.DcpResourceName}'.");
+            return null;
         }
 
         return stoppedBeforeLaunch ? DcpStopOutcome.StoppedBeforeLaunch : DcpStopOutcome.Stopped;
@@ -1401,7 +1469,7 @@ internal sealed class DcpExecutor : IDcpExecutor, IDcpObjectFactory, IAsyncDispo
         {
             // Nothing was launched, so the instance simply doesn't start: it's NotStarted rather than FailedToStart, and
             // the caller sees the cancellation. A Stop already reported it in the resource's log.
-            if (pending.TryEndCanceled(appResource.DcpResourceName))
+            if (pending.TryEndCanceled(appResource.DcpResourceName, out var leftToObject))
             {
                 if (!pending.IsCanceled(appResource.DcpResourceName))
                 {
@@ -1409,6 +1477,16 @@ internal sealed class DcpExecutor : IDcpExecutor, IDcpObjectFactory, IAsyncDispo
                 }
 
                 await PublishStartCanceledAsync(resourceReference).ConfigureAwait(false);
+            }
+            else if (leftToObject)
+            {
+                // The first start of an explicit-start persistent resource keeps the object that the AppHost created
+                // without starting it, which DCP may run. The start didn't change the object, so DCP won't report it
+                // again; show what it last reported instead of the Starting state that this start published, unless a
+                // start that began since determines the state.
+                resourceLogger.LogInformation("The start was canceled before the resource was launched.");
+                var dcpResourceName = appResource.DcpResourceName;
+                await _resourceWatcher.RepublishLastObservationAsync(dcpResourceName, () => pending.IsLeftToObject(dcpResourceName)).ConfigureAwait(false);
             }
 
             throw;
@@ -1471,35 +1549,40 @@ internal sealed class DcpExecutor : IDcpExecutor, IDcpObjectFactory, IAsyncDispo
         var stopsObject = IsDelayedStart(((IAppResource)resourceReference).DcpResource) &&
             _pendingStarts.HasObject(resourceReference.DcpResourceName);
         var outcome = _pendingStarts.Cancel(resourceReference.DcpResourceName, stopsObject, out var groupsToCancel, out var unwound, out var replacement);
-        var groupsCanceled = Task.CompletedTask;
-        try
+
+        // Report the stop at once, and cancel the starts at once. Both run user code that can block: publishing a state
+        // runs command-state callbacks and state factories under the instance's notification lock, and canceling a group
+        // runs the callbacks registered on its token, and the continuations of code that awaits it, on the calling thread.
+        // So run each on the thread pool, where the bounded wait below covers them: code that blocks in one of them
+        // mustn't hold the Stop beyond the timeout, or keep another group's starts from being canceled. Nothing depends
+        // on the order of the report and the cancellations: the registry already records the canceled starts, which is
+        // what dependency waits and state updates check, and a canceled start that reports its own end publishes the same
+        // NotStarted state.
+        var published = Task.CompletedTask;
+        if (outcome == PendingStartCancellation.Canceled && replacement is null)
         {
-            if (outcome == PendingStartCancellation.Canceled && replacement is null)
-            {
-                // Report the stop at once. A replica whose siblings share its startup wait stays out of that wait, which
-                // ends only when their dependencies are ready, so its start doesn't end sooner. The starting event tells
-                // that wait which replicas this start leaves out, so leaving Waiting this way doesn't release it.
-                LogStartCanceled();
-                await PublishStartCanceledAsync(resourceReference).ConfigureAwait(false);
-            }
+            // A replica whose siblings share its startup wait stays out of that wait, which ends only when their
+            // dependencies are ready, so its start doesn't end sooner. The starting event tells that wait which replicas
+            // this start leaves out, so leaving Waiting this way doesn't release it.
+            LogStartCanceled();
+            published = Task.Run(() => PublishStartCanceledAsync(resourceReference), CancellationToken.None);
         }
-        finally
+
+        var groupsCanceled = groupsToCancel
+            .Select(group => Task.Run(() => CancelGroup(group, resourceReference.DcpResourceName), CancellationToken.None))
+            .ToArray();
+
+        if (outcome == PendingStartCancellation.StopDeferred)
         {
-            // The canceled starts must end even if reporting the stop failed. Canceling runs the callbacks registered on
-            // the starts' token, and the continuations of code that awaits it, on the calling thread. Run them on the
-            // thread pool so that the bounded wait below covers them too: code that blocks there mustn't hold the Stop
-            // beyond the timeout.
-            if (groupsToCancel.Length > 0)
-            {
-                groupsCanceled = Task.Run(() => CancelGroups(groupsToCancel, resourceReference.DcpResourceName), CancellationToken.None);
-            }
+            _loggerService.GetLogger(resourceReference.DcpResourceName).LogInformation(
+                "Stopped while the resource was being created; it is stopped once it is created.");
         }
 
         try
         {
             // A start ends once the code that it waits for observes the cancellation. Code that ignores it mustn't hold
             // the Stop forever.
-            await Task.WhenAll(groupsCanceled, unwound).WaitAsync(CanceledStartUnwindTimeout, cancellationToken).ConfigureAwait(false);
+            await Task.WhenAll([published, .. groupsCanceled, unwound]).WaitAsync(CanceledStartUnwindTimeout, cancellationToken).ConfigureAwait(false);
         }
         catch (TimeoutException ex)
         {
@@ -1533,20 +1616,17 @@ internal sealed class DcpExecutor : IDcpExecutor, IDcpObjectFactory, IAsyncDispo
     // How long a Stop waits for a start that it canceled to end.
     internal TimeSpan CanceledStartUnwindTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
-    private void CancelGroups(PendingStartGroup[] groups, string dcpResourceName)
+    private void CancelGroup(PendingStartGroup group, string dcpResourceName)
     {
-        foreach (var group in groups)
+        try
         {
-            try
-            {
-                group.Cancel();
-            }
-            catch (Exception ex)
-            {
-                // A cancellation callback threw. The other callbacks still ran, and the start ends on its own, so the
-                // exception doesn't change the Stop's outcome; it must not go unobserved on the thread pool either.
-                _logger.LogWarning(ex, "A cancellation callback of the canceled start of '{ResourceName}' threw an exception.", dcpResourceName);
-            }
+            group.Cancel();
+        }
+        catch (Exception ex)
+        {
+            // A cancellation callback threw. The other callbacks still ran, and the start ends on its own, so the
+            // exception doesn't change the Stop's outcome; it must not go unobserved on the thread pool either.
+            _logger.LogWarning(ex, "A cancellation callback of the canceled start of '{ResourceName}' threw an exception.", dcpResourceName);
         }
     }
 

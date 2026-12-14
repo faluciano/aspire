@@ -1,7 +1,7 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
-#pragma warning disable ASPIRERESOURCELIFECYCLE001 // Current-state reads and application-state sources are experimental.
+#pragma warning disable ASPIRELIFECYCLE001 // Current-state reads and application-state sources are experimental.
 
 using System.Collections.Immutable;
 using System.Reflection;
@@ -207,6 +207,67 @@ public class ResourceNotificationTests
         Assert.Equal(KnownResourceStates.Running, update.Snapshot.State?.Text);
         Assert.Equal(startedAt, update.Snapshot.StartTimeStamp);
         Assert.Equal(7, Assert.Single(update.Snapshot.Properties, property => property.Name == KnownProperties.Executable.Pid).Value);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ApplicationStateSourceThatStopsReportingBeforeAnyObservationShowsTheStateThatTheUpdatesSet(bool sourceThrows)
+    {
+        // Nothing observed the instance's process or container yet. Once the source no longer reports a state, the instance
+        // shows the state that its updates set, not the source's last state.
+        var resource = new ExecutableResource("app", "command", ".");
+        var reportsState = true;
+        resource.Annotations.Add(new ResourceApplicationStateAnnotation(_ => reportsState
+            ? new ResourceApplicationState(new ResourceStateSnapshot(KnownResourceStates.Running, KnownResourceStateStyles.Success))
+            {
+                StartTimeStamp = new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc),
+                ExitCode = 0
+            }
+            : sourceThrows ? throw new InvalidOperationException("The source failed.") : null));
+        var notifications = ResourceNotificationServiceTestHelpers.Create();
+        var activeSince = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+        await notifications.PublishUpdateAsync(resource, "app-1", snapshot => snapshot with
+        {
+            State = new ResourceStateSnapshot("Active", KnownResourceStateStyles.Info),
+            StartTimeStamp = activeSince
+        });
+        Assert.True(notifications.TryGetCurrentState("app-1", out var withApplicationState));
+        Assert.Equal(KnownResourceStates.Running, withApplicationState.Snapshot.State?.Text);
+
+        reportsState = false;
+        await notifications.PublishUpdateAsync(resource, "app-1", snapshot => snapshot with { HealthReports = [new("check", HealthStatus.Healthy, null, null)] });
+
+        Assert.True(notifications.TryGetCurrentState("app-1", out var update));
+        Assert.Equal(new ResourceStateSnapshot("Active", KnownResourceStateStyles.Info), update.Snapshot.State);
+        Assert.Equal(activeSince, update.Snapshot.StartTimeStamp);
+        Assert.Null(update.Snapshot.ExitCode);
+    }
+
+    [Fact]
+    public async Task UpdatesOfAResourceWithAnApplicationStateSourceSeeTheDisplayOfMissingParameterValues()
+    {
+        // Updates build on what Aspire would publish without the source, and that includes the state that shows missing
+        // parameter values; for example, Rebuild leaves a replica that waits for them unchanged.
+        var resource = new ExecutableResource("app", "command", ".");
+        resource.Annotations.Add(new ResourceApplicationStateAnnotation(_ => null));
+        var notifications = ResourceNotificationServiceTestHelpers.Create();
+        await notifications.PublishUpdateAsync(resource, "app", snapshot => snapshot with { State = KnownResourceStates.Starting });
+        var password = new ParameterResource("password", _ => "unused", secret: true);
+        var passwordValue = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var passwordRead = notifications.WaitForParameterAsync(resource, password, new ValueTask<string?>(passwordValue.Task));
+
+        string? seenState = null;
+        await notifications.PublishUpdateAsync(resource, "app", snapshot =>
+        {
+            seenState = snapshot.State?.Text;
+            return snapshot;
+        });
+
+        Assert.Equal(KnownResourceStates.UnresolvedParameters, seenState);
+        passwordValue.SetResult("password-value");
+        await passwordRead.DefaultTimeout();
     }
 
     [Fact]

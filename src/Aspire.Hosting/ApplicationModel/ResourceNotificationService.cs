@@ -18,7 +18,7 @@ using Microsoft.Extensions.Options;
 using ContainerState = Aspire.Hosting.Dcp.Model.ContainerState;
 using ExecutableState = Aspire.Hosting.Dcp.Model.ExecutableState;
 
-#pragma warning disable ASPIRERESOURCELIFECYCLE001 // Application-state sources and lifecycle-command overrides are experimental.
+#pragma warning disable ASPIRELIFECYCLE001 // Application-state sources and lifecycle-command overrides are experimental.
 
 namespace Aspire.Hosting.ApplicationModel;
 
@@ -823,7 +823,7 @@ public class ResourceNotificationService : IDisposable
     /// This is an experimental feature and may change in future releases.
     /// </para>
     /// </remarks>
-    [Experimental("ASPIRERESOURCELIFECYCLE001", UrlFormat = "https://aka.ms/aspire/diagnostics/{0}")]
+    [Experimental("ASPIRELIFECYCLE001", UrlFormat = "https://aka.ms/aspire/diagnostics/{0}")]
     public IReadOnlyList<ResourceEvent> GetCurrentStates(IResource resource)
     {
         ArgumentNullException.ThrowIfNull(resource);
@@ -1058,17 +1058,15 @@ public class ResourceNotificationService : IDisposable
                 ? null
                 : notificationState.ApplicationStateTracking ?? ApplicationStateTracking.Initial;
 
-            // A resource with an application-state source publishes its URLs as inactive while it isn't Running, and the
-            // process ID that the source reports. Give the update the URLs and process ID that would otherwise be
-            // published, so it doesn't build on the source's values. For example, a container's snapshot keeps the
-            // properties of the previous one, so an orchestrator observation would otherwise record the source's
-            // process ID as the container's.
-            var factoryInput = applicationStateTracking?.UnmaskedUrls is { } unmaskedUrls
-                ? previousState with
-                {
-                    Urls = unmaskedUrls,
-                    Properties = SetProcessId(previousState.Properties, applicationStateTracking.UnmaskedProcessId)
-                }
+            // A resource with an application-state source publishes the application's state, timestamps, exit code, and
+            // process ID instead of its process's or container's, and its URLs as inactive while it isn't Running. Give the
+            // update the values that would otherwise be published, so it doesn't build on the source's values. For
+            // example, a container's snapshot keeps the properties of the previous one, so an orchestrator observation
+            // would otherwise record the source's process ID as the container's. And when the source stops reporting
+            // before the orchestrator observed the instance, the instance falls back to the state that its updates set,
+            // not to the source's last state.
+            var factoryInput = applicationStateTracking?.Unmasked is { } unmasked
+                ? unmasked.ApplyTo(previousState)
                 : previousState;
             var proposedState = stateFactory(factoryInput);
             if (applicationStateTracking is not null)
@@ -1081,7 +1079,10 @@ public class ResourceNotificationService : IDisposable
 
             if (applicationStateSource is not null)
             {
-                newState = ApplyApplicationState(resource, resourceId, applicationStateSource, applicationStateTracking!, notificationState, newState);
+                // Record what the update would publish without the source, including the display of missing parameter
+                // values, which the source can't replace.
+                applicationStateTracking = applicationStateTracking! with { Unmasked = UnmaskedValues.From(newState) };
+                newState = ApplyApplicationState(resource, resourceId, applicationStateSource, applicationStateTracking, notificationState, newState);
             }
 
             if (!string.Equals(newState.State?.Text, KnownResourceStates.Waiting, StringComparisons.ResourceState))
@@ -1434,7 +1435,8 @@ public class ResourceNotificationService : IDisposable
         }
 
         // Without an application state, the instance shows what the orchestrator last observed for its process or
-        // container.
+        // container. Before the orchestrator observed it, the snapshot already carries the state that the instance's
+        // updates set, because each update builds on the unmasked values (see PublishUpdateCoreAsync).
         if ((applicationState ?? tracking.OrchestratorState) is { } state)
         {
             snapshot = snapshot with
@@ -1944,13 +1946,14 @@ public class ResourceNotificationService : IDisposable
     /// <param name="AspirePhase">
     /// The Starting, Building, or FailedToStart state that Aspire published, while that phase lasts.
     /// </param>
-    /// <param name="UnmaskedUrls">The URLs as they would be published without the application-state source.</param>
-    /// <param name="UnmaskedProcessId">The process ID as it would be published without the application-state source.</param>
+    /// <param name="Unmasked">
+    /// The values that the instance's last update would have published without the application-state source, or
+    /// <see langword="null"/> before its first update.
+    /// </param>
     private sealed record ApplicationStateTracking(
         ResourceApplicationState? OrchestratorState,
         ResourceStateSnapshot? AspirePhase,
-        ImmutableArray<UrlSnapshot>? UnmaskedUrls,
-        int? UnmaskedProcessId)
+        UnmaskedValues? Unmasked)
     {
         private static readonly string[] s_launchedStates =
         [
@@ -1963,7 +1966,7 @@ public class ResourceNotificationService : IDisposable
             ExecutableState.Terminated
         ];
 
-        public static ApplicationStateTracking Initial { get; } = new(null, null, null, null);
+        public static ApplicationStateTracking Initial { get; } = new(null, null, null);
 
         public ApplicationStateTracking Update(CustomResourceSnapshot input, CustomResourceSnapshot proposed, bool isOrchestratorObservation)
         {
@@ -1999,7 +2002,7 @@ public class ResourceNotificationService : IDisposable
                 aspirePhase = IsAspirePhase(proposed.State?.Text) ? proposed.State : null;
             }
 
-            return new(orchestratorState, aspirePhase, proposed.Urls, GetProcessId(proposed.Properties));
+            return this with { OrchestratorState = orchestratorState, AspirePhase = aspirePhase };
 
             static bool IsAspirePhase(string? state) =>
                 string.Equals(state, KnownResourceStates.Starting, StringComparisons.ResourceState) ||
@@ -2013,6 +2016,39 @@ public class ResourceNotificationService : IDisposable
                 state is not null && s_launchedStates.Contains(state, StringComparers.ResourceState);
 
         }
+    }
+
+    /// <summary>
+    /// The snapshot values that an application-state source replaces, as an instance's update would publish them without
+    /// the source.
+    /// </summary>
+    private sealed record UnmaskedValues(
+        ResourceStateSnapshot? State,
+        int? ExitCode,
+        DateTime? StartTimeStamp,
+        DateTime? StopTimeStamp,
+        ImmutableArray<UrlSnapshot> Urls,
+        int? ProcessId)
+    {
+        public static UnmaskedValues From(CustomResourceSnapshot snapshot) => new(
+            snapshot.State,
+            snapshot.ExitCode,
+            snapshot.StartTimeStamp,
+            snapshot.StopTimeStamp,
+            snapshot.Urls,
+            GetProcessId(snapshot.Properties));
+
+        // Keeps the State instance, so that an update that doesn't set the state still passes the input's instance on
+        // (see ApplicationStateTracking.Update).
+        public CustomResourceSnapshot ApplyTo(CustomResourceSnapshot snapshot) => snapshot with
+        {
+            State = State,
+            ExitCode = ExitCode,
+            StartTimeStamp = StartTimeStamp,
+            StopTimeStamp = StopTimeStamp,
+            Urls = Urls,
+            Properties = SetProcessId(snapshot.Properties, ProcessId)
+        };
     }
 
     private static int? GetProcessId(ImmutableArray<ResourcePropertySnapshot> properties)

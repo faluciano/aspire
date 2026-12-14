@@ -217,11 +217,13 @@ public class HandleRegistryTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task DisposeAsync_StopsOwnedApplicationBeforeDisposingServices(bool duplicateHandle)
+    public async Task DisposeAsync_ShutsDownRunningApplicationOnceBeforeDisposingServices(bool duplicateHandle)
     {
         var service = new BlockingHostedService();
         await using var application = RemoteHostShutdownTestServices.CreateApplication(service);
-        await application.StartAsync(TestContext.Current.CancellationToken);
+        // As a guest's run: the run stops the application, and disposing the registry mustn't stop it a second time.
+        var run = application.RunAsync(CancellationToken.None);
+        await service.Started.Task.DefaultTimeout();
         var registry = new HandleRegistry();
         registry.Register(application, "test/Application");
         if (duplicateHandle)
@@ -242,15 +244,19 @@ public class HandleRegistryTests
             await disposal.DefaultTimeout();
         }
 
+        await run.DefaultTimeout();
         Assert.Equal(["started", "stopping", "stopped", "disposed"], service.Events.ToArray());
         Assert.Equal(0, registry.Count);
     }
 
     [Fact]
-    public async Task DisposeAsync_PreservesStopAndDisposalFailuresAndCleansOtherHandles()
+    public async Task DisposeAsync_PreservesDisposalFailuresAndCleansOtherHandles()
     {
+        // The run reports a failure of the application's stop to its caller; the registry reports the failures of the
+        // disposals, and still disposes the other handles.
         var stoppingException = new InvalidOperationException("Application stopping failed.");
         var disposalException = new IOException("Application disposal failed.");
+        var otherDisposalException = new InvalidOperationException("Other handle disposal failed.");
         var service = new BlockingHostedService
         {
             StoppingException = stoppingException,
@@ -258,16 +264,22 @@ public class HandleRegistryTests
         };
         service.ReleaseStopping.TrySetResult();
         var application = RemoteHostShutdownTestServices.CreateApplication(service);
-        await application.StartAsync(TestContext.Current.CancellationToken);
+        var run = application.RunAsync(CancellationToken.None);
+        await service.Started.Task.DefaultTimeout();
         using var otherHandle = new CancellationTokenSource();
+        var failingHandle = new BlockingAsyncDisposable { DisposalException = otherDisposalException };
+        failingHandle.ReleaseDisposal.TrySetResult();
         var registry = new HandleRegistry();
         registry.Register(application, "test/Application");
+        registry.Register(failingHandle, "test/FailingDisposable");
         registry.Register(otherHandle, "test/Disposable");
 
         var exception = await Assert.ThrowsAsync<AggregateException>(
             () => registry.DisposeAsync().AsTask().DefaultTimeout());
 
-        Assert.Equal([stoppingException, disposalException], exception.InnerExceptions);
+        Assert.Equal([disposalException, otherDisposalException], exception.InnerExceptions);
+        var runException = await Assert.ThrowsAnyAsync<Exception>(() => run.DefaultTimeout());
+        Assert.Contains(stoppingException, runException is AggregateException aggregate ? aggregate.InnerExceptions : [runException]);
         Assert.True(service.Disposed.Task.IsCompletedSuccessfully);
         Assert.Throws<ObjectDisposedException>(() => otherHandle.Token);
         Assert.Equal(0, registry.Count);

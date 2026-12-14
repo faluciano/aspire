@@ -28,7 +28,7 @@ namespace Aspire.Hosting.ApplicationModel;
 /// The callback that receives the resource instance identifier and returns <see langword="false"/> to start the
 /// instance without waiting for its dependencies.
 /// </param>
-[Experimental("ASPIRERESOURCELIFECYCLE001", UrlFormat = "https://aka.ms/aspire/diagnostics/{0}")]
+[Experimental("ASPIRELIFECYCLE001", UrlFormat = "https://aka.ms/aspire/diagnostics/{0}")]
 public sealed class ResourceDependencyWaitFilterAnnotation(Func<string, bool> shouldWait) : IResourceAnnotation
 {
     /// <summary>

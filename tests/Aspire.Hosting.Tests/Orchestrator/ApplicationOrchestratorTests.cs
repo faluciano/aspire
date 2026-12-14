@@ -2,14 +2,17 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 #pragma warning disable CS0618 // Retain legacy project orchestration with synthetic metadata.
-#pragma warning disable ASPIRERESOURCELIFECYCLE001 // Resource lifecycle seams are experimental.
+#pragma warning disable ASPIRELIFECYCLE001 // Resource lifecycle seams are experimental.
+#pragma warning disable ASPIREPROJECTS001 // ProjectLaunchDefaultsAnnotation is experimental.
 using System.Collections.Concurrent;
+using System.Globalization;
 using Aspire.Dashboard.Model;
 using Aspire.Hosting.Dashboard;
 using Aspire.Hosting.Dcp;
 using Aspire.Hosting.Eventing;
 using Aspire.Hosting.Orchestrator;
 using Aspire.Hosting.Pipelines;
+using Aspire.Hosting.Resources;
 using Aspire.Hosting.Tests.Utils;
 using Aspire.Hosting.Utils;
 using Microsoft.AspNetCore.InternalTesting;
@@ -2013,6 +2016,84 @@ public class ApplicationOrchestratorTests(ITestOutputHelper testOutputHelper)
 
         Assert.Equal(ResourceStopResult.Stopped, await appOrchestrator.StopResourceAsync("app-abc", TestContext.Current.CancellationToken).DefaultTimeout());
         Assert.Equal(["app-abc"], executor.StoppedResources);
+    }
+
+    [Fact]
+    public async Task RebuildOfAProjectWhoseStopWaitsForParametersReportsThemWithoutBuilding()
+    {
+        // The Stop didn't stop the replica, so building would replace the binary under a replica that may still run, and
+        // restarting it would wait behind its start.
+        var builder = DistributedApplication.CreateBuilder();
+        var project = new ProjectResource("project");
+        project.Annotations.Add(new ProjectLaunchDefaultsAnnotation());
+        project.Annotations.Add(new DcpInstancesAnnotation([new DcpInstance("project-abc", "abc", 0)]));
+        project.AddLifeCycleCommands();
+        builder.AddResource(project);
+        var rebuilder = new ProjectRebuilderResource("project-rebuilder", project, Path.Combine(builder.AppHostDirectory, "project.csproj"));
+        builder.AddResource(rebuilder);
+        var password = new ParameterResource("password", _ => "unused", secret: true);
+
+        using var app = builder.Build();
+        var model = app.Services.GetRequiredService<DistributedApplicationModel>();
+        var notifications = ResourceNotificationServiceTestHelpers.Create();
+        var loggerService = new ResourceLoggerService();
+        var executor = new TestDcpExecutor { OnCancelPendingStartAsync = (_, _) => Task.FromResult(PendingStartCancellation.Committed) };
+        executor.AddResource(project, "project-abc");
+        executor.AddResource(rebuilder, "project-rebuilder");
+        var orchestrator = CreateOrchestrator(model, notifications, resourceLoggerService: loggerService, dcpExecutor: executor);
+        await notifications.PublishUpdateAsync(project, "project-abc", s => s with { State = KnownResourceStates.Running }).DefaultTimeout();
+        var passwordValue = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var passwordRead = notifications.WaitForParameterAsync(project, password, new ValueTask<string?>(passwordValue.Task));
+
+        var services = new ServiceCollection()
+            .AddSingleton(orchestrator)
+            .AddSingleton(notifications)
+            .AddSingleton(loggerService)
+            .AddSingleton(model)
+            .BuildServiceProvider();
+        var rebuild = project.Annotations.OfType<ResourceCommandAnnotation>().Single(a => a.Name == KnownResourceCommands.RebuildCommand);
+        var result = await rebuild.ExecuteCommand(new ExecuteCommandContext
+        {
+            ResourceName = "project-abc",
+            Services = services,
+            CancellationToken = TestContext.Current.CancellationToken,
+            Arguments = new InteractionInputCollection([]),
+            Logger = NullLogger.Instance
+        }).DefaultTimeout();
+
+        Assert.False(result.Success);
+        Assert.Equal(
+            string.Format(CultureInfo.InvariantCulture, CommandStrings.ResourceWaitingForParameters, project.GetResolvedDisplayResourceName("project-abc"), "password"),
+            result.Message);
+        Assert.Empty(executor.StoppedResources);
+        Assert.Empty(executor.StartedResources);
+        Assert.True(notifications.TryGetCurrentState("project-abc", out var state));
+        Assert.NotEqual(KnownResourceStates.Building, state.Snapshot.State?.Text);
+
+        passwordValue.SetResult("password-value");
+        await passwordRead.DefaultTimeout();
+    }
+
+    [Fact]
+    public async Task StopWhileTheStartupCreatesTheResourceWithoutStartingItReportsThatItDidNotStart()
+    {
+        // The startup stops the object once it exists; the Stop doesn't wait for the creation, which can wait for
+        // parameter values.
+        var builder = DistributedApplication.CreateBuilder();
+        var resource = builder.AddResource(new CustomResourceWithWaitSupport("app"));
+
+        using var app = builder.Build();
+        var resourceNotificationService = ResourceNotificationServiceTestHelpers.Create();
+        var executor = new TestDcpExecutor { OnCancelPendingStartAsync = (_, _) => Task.FromResult(PendingStartCancellation.StopDeferred) };
+        executor.AddResource(resource.Resource, "app-abc");
+        var appOrchestrator = CreateOrchestrator(app.Services.GetRequiredService<DistributedApplicationModel>(), notificationService: resourceNotificationService, dcpExecutor: executor);
+
+        var stopResult = await appOrchestrator.StopResourceAsync("app-abc", TestContext.Current.CancellationToken).DefaultTimeout();
+        var cancellationResult = await appOrchestrator.CancelPendingStartAsync("app-abc", TestContext.Current.CancellationToken).DefaultTimeout();
+
+        Assert.Equal(ResourceStopResult.StartCanceled, stopResult);
+        Assert.Equal(ResourceStartCancellationStatus.Canceled, cancellationResult.Status);
+        Assert.Empty(executor.StoppedResources);
     }
 
     [Fact]

@@ -65,6 +65,127 @@ public class PendingStartRegistryTests
     }
 
     [Fact]
+    public void StopOfAnExplicitStartObjectThatAStartDeletedMeanwhileCancelsTheStart()
+    {
+        // The Stop found the object before it took the registry's lock, and the start that replaces the stopped object
+        // deleted it in between. Nothing runs, so the start was canceled, and it reports that the instance didn't start.
+        var registry = new PendingStartRegistry();
+        registry.ObjectCreated("app");
+        registry.ObjectStopped("app");
+        using var start = registry.Begin(["app"], CancellationToken.None);
+        start.HoldsInstanceLock("app");
+        var stopsObject = registry.HasObject("app");
+        using (var deletion = BeginDeletion(start, "app"))
+        {
+            deletion.Complete();
+        }
+
+        Assert.Equal(PendingStartCancellation.Canceled, registry.Cancel("app", stopsObject, out var groups, out _, out var replacement));
+
+        Assert.Null(replacement);
+        Assert.Same(start, Assert.Single(groups));
+        Assert.True(start.TryEndCanceled("app"));
+        Assert.True(registry.IsCanceled("app"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AStartOfAnExplicitStartObjectWhoseCallerGaveUpLeavesTheStateToTheObjectUnlessItWasStopped(bool stopped)
+    {
+        // DCP may have found the object's workload already running, and the canceled start leaves the object as it was,
+        // so DCP's report determines the instance's state. A stopped object can't run, and the start would replace it.
+        var registry = new PendingStartRegistry();
+        registry.ObjectCreated("app");
+        if (stopped)
+        {
+            registry.ObjectStopped("app");
+        }
+        using var caller = new CancellationTokenSource();
+        using var start = registry.Begin(["app"], caller.Token);
+        start.HoldsInstanceLock("app");
+        caller.Cancel();
+
+        Assert.Equal(stopped, start.TryEndCanceled("app", out var leftToObject));
+        Assert.Equal(!stopped, leftToObject);
+        Assert.Equal(stopped, registry.IsCanceled("app"));
+    }
+
+    [Fact]
+    public void AStartThatBeginsAfterACanceledStartLeftTheStateToTheObjectDeterminesTheStateInstead()
+    {
+        // The canceled start republishes what DCP last reported for the object; that report mustn't replace the states of
+        // a start that began meanwhile.
+        var registry = new PendingStartRegistry();
+        registry.ObjectCreated("app");
+        using var caller = new CancellationTokenSource();
+        using var canceled = registry.Begin(["app"], caller.Token);
+        canceled.HoldsInstanceLock("app");
+        caller.Cancel();
+        Assert.False(canceled.TryEndCanceled("app", out var leftToObject));
+        Assert.True(leftToObject);
+        Assert.True(canceled.IsLeftToObject("app"));
+
+        using var newer = registry.Begin(["app"], CancellationToken.None);
+
+        Assert.False(canceled.IsLeftToObject("app"));
+    }
+
+    [Fact]
+    public void StopWhileTheStartupCreatesAnExplicitStartObjectStopsTheObjectOnceCreated()
+    {
+        // The creation can wait for parameter values; DCP may find a running workload for the object once it exists.
+        var registry = new PendingStartRegistry();
+        registry.BeginObjectCreation("app");
+
+        Assert.Equal(PendingStartCancellation.StopDeferred, registry.Cancel("app", stopsObject: false, out var groups, out _, out var replacement));
+
+        Assert.Empty(groups);
+        Assert.Null(replacement);
+        Assert.False(registry.IsCanceled("app"));
+        Assert.True(registry.ObjectCreated("app"));
+        Assert.True(registry.HasObject("app"));
+        registry.EndObjectCreation("app");
+        Assert.Equal(PendingStartCancellation.None, registry.Cancel("app", stopsObject: false, out _, out _, out _));
+    }
+
+    [Fact]
+    public void StopOfAStartQueuedBehindTheCreationOfAnExplicitStartObjectAlsoStopsTheObjectOnceCreated()
+    {
+        var registry = new PendingStartRegistry();
+        registry.BeginObjectCreation("app");
+        using var queued = registry.Begin(["app"], CancellationToken.None);
+
+        Assert.Equal(PendingStartCancellation.Canceled, registry.Cancel("app", stopsObject: false, out var groups, out _, out _));
+
+        Assert.Same(queued, Assert.Single(groups));
+        Assert.True(registry.ObjectCreated("app"));
+    }
+
+    [Fact]
+    public void StartAfterAStopDuringTheCreationOfAnExplicitStartObjectSupersedesTheStop()
+    {
+        var registry = new PendingStartRegistry();
+        registry.BeginObjectCreation("app");
+        Assert.Equal(PendingStartCancellation.StopDeferred, registry.Cancel("app", stopsObject: false, out _, out _, out _));
+        using var start = registry.Begin(["app"], CancellationToken.None);
+
+        Assert.False(registry.ObjectCreated("app"));
+    }
+
+    [Fact]
+    public void ACreationOfAnExplicitStartObjectThatFailedForgetsTheStop()
+    {
+        var registry = new PendingStartRegistry();
+        registry.BeginObjectCreation("app");
+        Assert.Equal(PendingStartCancellation.StopDeferred, registry.Cancel("app", stopsObject: false, out _, out _, out _));
+        registry.EndObjectCreation("app");
+
+        Assert.Equal(PendingStartCancellation.None, registry.Cancel("app", stopsObject: false, out _, out _, out _));
+        Assert.False(registry.ObjectCreated("app"));
+    }
+
+    [Fact]
     public void StopOfAStartQueuedBehindALaunchedObjectStopsThatObject()
     {
         // A start reached DCP and ended, so its object runs. A queued start (for example, a Start command that waited for

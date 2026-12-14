@@ -153,7 +153,7 @@ internal sealed class HandleRegistry : IAsyncDisposable
     public int Count => _handles.Count;
 
     /// <summary>
-    /// Stops owned hosts, disposes registered objects, and clears the registry.
+    /// Shuts down owned hosts, disposes registered objects, and clears the registry.
     /// </summary>
     public async ValueTask DisposeAsync()
     {
@@ -161,15 +161,27 @@ internal sealed class HandleRegistry : IAsyncDisposable
         _handles.Clear();
         List<Exception>? exceptions = null;
 
-        // DistributedApplication implements IHost, but disposal alone does not run its
-        // hosted-service shutdown hooks. Stop every owned host before disposing any handles,
-        // so that shutdown work runs while the application's services and DCP are still alive.
-        // The application's own HostOptions shutdown timeout bounds its normal stop.
+        // Shut down owned hosts before disposing any other handle, so that their shutdown work runs while the services
+        // and DCP that it uses are still alive. A host that is asynchronously disposable shuts itself down: for example,
+        // a DistributedApplication that the guest runs is stopped by its RunAsync, which stops the host once the
+        // application stops, and its DisposeAsync asks that run to stop the application and disposes the host after the
+        // run returns. Stopping such a host here as well would run its hosted services' shutdown twice and concurrently.
+        // Other hosts are stopped, since disposal alone doesn't run their hosted services' shutdown hooks. The host's
+        // HostOptions shutdown timeout bounds its stop.
+        var disposedHosts = new HashSet<object>(ReferenceEqualityComparer.Instance);
         foreach (var host in entries.Select(entry => entry.Object).OfType<IHost>().Distinct<IHost>(ReferenceEqualityComparer.Instance))
         {
             try
             {
-                await host.StopAsync().ConfigureAwait(false);
+                if (host is IAsyncDisposable asyncDisposable)
+                {
+                    disposedHosts.Add(host);
+                    await asyncDisposable.DisposeAsync().ConfigureAwait(false);
+                }
+                else
+                {
+                    await host.StopAsync().ConfigureAwait(false);
+                }
             }
             catch (Exception ex)
             {
@@ -179,6 +191,11 @@ internal sealed class HandleRegistry : IAsyncDisposable
 
         foreach (var entry in entries)
         {
+            if (disposedHosts.Contains(entry.Object))
+            {
+                continue;
+            }
+
             try
             {
                 if (entry.Object is IAsyncDisposable asyncDisposable)
