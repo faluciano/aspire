@@ -43,6 +43,7 @@ public class AzureFunctionsV2Tests(ITestOutputHelper outputHelper)
         Assert.Equal(Path.GetDirectoryName(path), functions.Resource.WorkingDirectory);
         Assert.Single(functions.Resource.Annotations.OfType<IProjectMetadata>());
         Assert.Single(functions.Resource.Annotations.OfType<AzureFunctionsAnnotation>());
+        Assert.Single(functions.Resource.Annotations.OfType<DisableMSBuildNodeReuseAnnotation>());
         Assert.True(functions.Resource.SupportsDotnetProgramPublishing());
         Assert.Equal("func", Assert.Single(functions.Resource.Annotations.OfType<RequiredCommandAnnotation>()).Command);
         Assert.Throws<InvalidOperationException>(() => functions.WithDotnetBaseDefaults(new ProjectResourceOptions()));
@@ -321,6 +322,10 @@ public class AzureFunctionsV2Tests(ITestOutputHelper outputHelper)
             string[] expectedArguments = expectedConfiguration is null
                 ? [$"-flp9:LogFile={buildLogPath};Verbosity=minimal"]
                 : ["--configuration", expectedConfiguration, $"-flp9:LogFile={buildLogPath};Verbosity=minimal"];
+            if (OperatingSystem.IsWindows())
+            {
+                expectedArguments = [.. expectedArguments, "-nodeReuse:false"];
+            }
             Assert.Equal(expectedArguments, arguments.Skip(2));
             await app.ResourceNotifications.PublishUpdateAsync(build, snapshot => snapshot with
             {

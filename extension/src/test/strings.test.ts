@@ -45,7 +45,7 @@ suite('utils/strings tests', () => {
     test('Functions external-build errors have localized catalog entries without payload values', () => {
         const extensionRoot = path.resolve(__dirname, '..', '..');
         const packageNls = JSON.parse(fs.readFileSync(path.join(extensionRoot, 'package.nls.json'), 'utf8')) as Record<string, string>;
-        const xlf = fs.readFileSync(path.join(extensionRoot, 'loc', 'xlf', 'aspire-vscode.xlf'), 'utf8');
+        const xlf = fs.readFileSync(path.join(extensionRoot, 'loc', 'aspire-vscode.xliff'), 'utf8');
 
         assert.strictEqual(packageNls['aspire-vscode.strings.azureFunctionsInvalidExternalBuildConfiguration'], locStrings.azureFunctionsInvalidExternalBuildConfiguration);
         assert.strictEqual(

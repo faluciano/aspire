@@ -23,8 +23,8 @@ namespace Aspire.Hosting.Dotnet;
 /// </summary>
 internal static partial class DotnetProjectBuildCoordinator
 {
-    private const int MaxReportedBuildOutputLines = 20;
-    private const int MaxReportedBuildOutputLineLength = 1000;
+    internal const int MaxReportedBuildOutputLines = 20;
+    internal const int MaxReportedBuildOutputLineLength = 1000;
     private static readonly TimeSpan s_buildLogProbeInterval = TimeSpan.FromMilliseconds(100);
     private static readonly TimeSpan s_buildOutputReadTimeout = TimeSpan.FromSeconds(10);
     private static readonly ConditionalWeakTable<IResource, BuildFailureState> s_buildFailures = new();
@@ -498,7 +498,7 @@ internal static partial class DotnetProjectBuildCoordinator
 
     // Matches MSBuild canonical error lines such as "File.cs(1,2): error CS1002: ..." or "MSBUILD : error MSB1009: ...".
     [GeneratedRegex(@"(^|\s|:)error(\s+[A-Za-z]+\d+)?\s*:", RegexOptions.CultureInvariant)]
-    private static partial Regex MsBuildErrorRegex();
+    internal static partial Regex MsBuildErrorRegex();
 
     internal static bool IsSettledBuildSnapshot(CustomResourceSnapshot snapshot) =>
         snapshot.State?.Text == KnownResourceStates.FailedToStart ||
@@ -897,6 +897,22 @@ internal static partial class DotnetProjectBuildCoordinator
                         "or remove the build customization.");
                 }
 
+                // On Windows, reused MSBuild processes can keep the build outputs of projects marked with
+                // DisableMSBuildNodeReuseAnnotation open, making their next build fail, so those builds don't reuse
+                // MSBuild nodes (https://github.com/dotnet/msbuild/issues/15881).
+                var honorNodeReuseOptOut = OperatingSystem.IsWindows();
+                if (honorNodeReuseOptOut)
+                {
+                    // Rebuild builds only its own project. Configure it even when an IDE owns the initial build.
+                    foreach (var entry in resourceEntries.Where(DisablesMSBuildNodeReuse))
+                    {
+                        if (FindRebuilder(model, entry.Registration.Resource) is { } rebuilder)
+                        {
+                            rollbackActions.Push(DisableMSBuildNodeReuse(rebuilder));
+                        }
+                    }
+                }
+
                 var buildEntries = resourceEntries
                     .Where(entry => IsSupportedPath(entry.Metadata.ProjectPath) &&
                         (entry.Metadata.SuppressBuild || entry.Registration.BuildOnly))
@@ -947,6 +963,12 @@ internal static partial class DotnetProjectBuildCoordinator
                     var buildResource = index == 0
                         ? primaryBuildResource
                         : CreateBuildResource(step.Configuration, index + 1);
+
+                    if (honorNodeReuseOptOut && step.Projects.Any(DisablesMSBuildNodeReuse))
+                    {
+                        // A coordinated build is one MSBuild invocation, so every project in the group shares the switch.
+                        rollbackActions.Push(DisableMSBuildNodeReuse(buildResource));
+                    }
 
                     if (step.IsTraversal)
                     {
@@ -1350,6 +1372,20 @@ internal static partial class DotnetProjectBuildCoordinator
                 target.Annotations.Remove(annotation);
                 sharedBuildEnvironment.ReleaseResponseFile(target);
             };
+        }
+
+        private static bool DisablesMSBuildNodeReuse(ProjectEntry entry) =>
+            entry.Registration.Resource.HasAnnotationOfType<DisableMSBuildNodeReuseAnnotation>();
+
+        /// <summary>
+        /// Makes a resource that performs a build (the coordinated build resource or the project rebuilder) run MSBuild
+        /// without node reuse.
+        /// </summary>
+        private static Action DisableMSBuildNodeReuse(IResource target)
+        {
+            var annotation = new CommandLineArgsCallbackAnnotation(static args => args.Add("-nodeReuse:false"));
+            target.Annotations.Add(annotation);
+            return () => target.Annotations.Remove(annotation);
         }
 
         private static Action ValidateMaterializedBuildCallbacks(

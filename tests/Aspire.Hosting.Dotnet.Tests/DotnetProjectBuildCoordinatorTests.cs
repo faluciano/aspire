@@ -397,6 +397,152 @@ public class DotnetProjectBuildCoordinatorTests(ITestOutputHelper outputHelper)
         Assert.Equal(expectedRebuildArgs, rebuildArgs.Where(argument => !argument.StartsWith('@')));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MSBuildNodeReuseOptOutAppliesToItsBuildGroupAndRebuildOnWindows(bool customizedBuild)
+    {
+        using var workspace = TemporaryWorkspace.Create(outputHelper);
+        using var builder = TestDistributedApplicationBuilder.Create(
+            options => options.ProjectDirectory = workspace.Path,
+            outputHelper);
+        var apiPath = CreateProject(workspace.Path, "Api", "Api.csproj");
+        var functionsPath = CreateProject(workspace.Path, "Functions", "Functions.csproj");
+        builder.AddDotnetProject("api", apiPath, options => options.ExcludeLaunchProfile = true);
+        var functions = builder.AddDotnetProject("functions", functionsPath, options => options.ExcludeLaunchProfile = true)
+            .WithAnnotation(new DisableMSBuildNodeReuseAnnotation());
+        if (customizedBuild)
+        {
+            functions.WithBuildEnvironment("BUILD_FLAVOR", "custom");
+        }
+
+        await using var app = builder.Build();
+        await app.ExecuteBeforeStartHooksAsync(TestContext.Current.CancellationToken);
+
+        string[] nodeReuseSwitch = OperatingSystem.IsWindows() ? ["-nodeReuse:false"] : [];
+        var buildResources = builder.Resources.OfType<DotnetProjectBuildResource>().ToArray();
+        if (customizedBuild)
+        {
+            Assert.Collection(
+                buildResources,
+                traversalBuild => Assert.Equal([NormalizeProjectPath(apiPath)], traversalBuild.ProjectPaths),
+                directBuild => Assert.Equal([NormalizeProjectPath(functionsPath)], directBuild.ProjectPaths));
+            await AssertBuildArgumentsAsync(buildResources[0], []);
+            await AssertBuildArgumentsAsync(buildResources[1], nodeReuseSwitch);
+        }
+        else
+        {
+            var traversalBuild = Assert.Single(buildResources);
+            Assert.Equal([NormalizeProjectPath(apiPath), NormalizeProjectPath(functionsPath)], traversalBuild.ProjectPaths);
+            await AssertBuildArgumentsAsync(traversalBuild, nodeReuseSwitch);
+        }
+
+        await AssertRebuildArgumentsAsync(builder, app, "api", apiPath, []);
+        await AssertRebuildArgumentsAsync(builder, app, "functions", functionsPath, nodeReuseSwitch);
+
+        async Task AssertBuildArgumentsAsync(DotnetProjectBuildResource buildResource, string[] expectedSwitches)
+        {
+            var arguments = await ArgumentEvaluator.GetArgumentListAsync(buildResource, app.Services);
+            var expected = new List<string> { "build", arguments[1] };
+            AddExpectedConfiguration(builder, expected);
+            AddExpectedBuildLog(builder, buildResource, expected);
+            expected.AddRange(expectedSwitches);
+            Assert.Equal(expected, arguments.Where(argument => !argument.StartsWith('@')));
+        }
+    }
+
+    [Fact]
+    public async Task MSBuildNodeReuseOptOutAppliesToRebuildWhenIdeBuildsProject()
+    {
+        using var workspace = TemporaryWorkspace.Create(outputHelper);
+        using var builder = TestDistributedApplicationBuilder.Create(
+            options => options.ProjectDirectory = workspace.Path,
+            outputHelper);
+        builder.Configuration["DEBUG_SESSION_PORT"] = "localhost:12345";
+        builder.Configuration[KnownConfigNames.DebugSessionInfo] = JsonSerializer.Serialize(new RunSessionInfo
+        {
+            ProtocolsSupported = ["test"],
+            SupportedLaunchConfigurations = [KnownLaunchConfigurationTypes.Project, KnownLaunchConfigurationTypes.ProjectWithExternalBuild, "test-functions"]
+        });
+        var path = CreateProject(workspace.Path, "Functions", "Functions.csproj");
+        var functions = builder.AddDotnetProject(
+            "functions", path,
+            static (name, directory) => new TestDotnetProjectResource(name, directory),
+            "test-functions-with-external-build.v1",
+            resource => resource.WithDotnetBaseDefaults(new ProjectResourceOptions { ExcludeLaunchProfile = true })
+                .WithDebugSupport(
+                    mode => new ProjectLaunchConfiguration { Mode = mode, ProjectPath = path },
+                    "test-functions")
+                .WithAnnotation(new DisableMSBuildNodeReuseAnnotation()),
+            static (_, _, arguments) => arguments);
+        await using var app = builder.Build();
+
+        await PublishBeforeStartAsync(builder, app);
+
+        // The legacy launcher builds the project, so no coordinated build exists.
+        Assert.False(functions.Resource.GetProjectMetadata().SuppressBuild);
+        Assert.Empty(builder.Resources.OfType<DotnetProjectBuildResource>());
+        await AssertRebuildArgumentsAsync(
+            builder,
+            app,
+            "functions",
+            path,
+            OperatingSystem.IsWindows() ? ["-nodeReuse:false"] : []);
+    }
+
+    [Fact]
+    public async Task MSBuildNodeReuseOptOutIsRolledBackBeforeRetry()
+    {
+        using var workspace = TemporaryWorkspace.Create(outputHelper);
+        using var builder = TestDistributedApplicationBuilder.Create(
+            options => options.ProjectDirectory = workspace.Path,
+            outputHelper);
+        var functionsPath = CreateProject(workspace.Path, "Functions", "Functions.csproj");
+        var apiPath = CreateProject(workspace.Path, "Api", "Api.csproj");
+        // A separate global.json puts the projects in different build groups, so creating the second group's build
+        // resource fails after the first group and the rebuilder were configured.
+        File.WriteAllText(Path.Combine(Path.GetDirectoryName(functionsPath)!, "global.json"), """
+            {
+              "sdk": {
+                "version": "1.2.3",
+                "rollForward": "disable"
+              }
+            }
+            """);
+        builder.AddDotnetProject("functions", functionsPath, options => options.ExcludeLaunchProfile = true)
+            .WithAnnotation(new DisableMSBuildNodeReuseAnnotation());
+        builder.AddDotnetProject("api", apiPath, options => options.ExcludeLaunchProfile = true);
+        var conflictingResource = new ParameterResource(
+            $"{DotnetProjectBuildCoordinator.BuildResourceName}-2",
+            _ => "conflict");
+        conflictingResource.Annotations.Add(NameValidationPolicyAnnotation.None);
+        builder.AddResource(conflictingResource);
+        var primaryBuildResource = Assert.Single(builder.Resources.OfType<DotnetProjectBuildResource>());
+        var rebuilder = Assert.Single(
+            builder.Resources.OfType<ProjectRebuilderResource>(),
+            resource => resource.Name == "functions-rebuilder");
+        var buildCallbackCount = primaryBuildResource.Annotations.OfType<CommandLineArgsCallbackAnnotation>().Count();
+        var rebuildCallbackCount = rebuilder.Annotations.OfType<CommandLineArgsCallbackAnnotation>().Count();
+        await using var app = builder.Build();
+
+        await Assert.ThrowsAsync<DistributedApplicationException>(() => PublishBeforeStartAsync(builder, app));
+
+        Assert.Equal(buildCallbackCount, primaryBuildResource.Annotations.OfType<CommandLineArgsCallbackAnnotation>().Count());
+        Assert.Equal(rebuildCallbackCount, rebuilder.Annotations.OfType<CommandLineArgsCallbackAnnotation>().Count());
+
+        Assert.True(builder.Resources.Remove(conflictingResource));
+        await PublishBeforeStartAsync(builder, app);
+
+        string[] nodeReuseSwitch = OperatingSystem.IsWindows() ? ["-nodeReuse:false"] : [];
+        var buildArguments = await ArgumentEvaluator.GetArgumentListAsync(primaryBuildResource, app.Services);
+        var expectedBuildArguments = new List<string> { "build", buildArguments[1] };
+        AddExpectedConfiguration(builder, expectedBuildArguments);
+        AddExpectedBuildLog(builder, primaryBuildResource, expectedBuildArguments);
+        expectedBuildArguments.AddRange(nodeReuseSwitch);
+        Assert.Equal(expectedBuildArguments, buildArguments);
+        await AssertRebuildArgumentsAsync(builder, app, "functions", functionsPath, nodeReuseSwitch);
+    }
+
     [Fact]
     public async Task MultithreadedBuildSettingIsReevaluatedOnRestart()
     {
@@ -6374,5 +6520,22 @@ public class DotnetProjectBuildCoordinatorTests(ITestOutputHelper outputHelper)
             expected.Add("--configuration");
             expected.Add(configuration);
         }
+    }
+
+    private static async Task AssertRebuildArgumentsAsync(
+        IDistributedApplicationBuilder builder,
+        DistributedApplication app,
+        string resourceName,
+        string projectPath,
+        string[] expectedSwitches)
+    {
+        var rebuilder = Assert.Single(
+            builder.Resources.OfType<ProjectRebuilderResource>(),
+            resource => resource.Name == $"{resourceName}-rebuilder");
+        var arguments = await ArgumentEvaluator.GetArgumentListAsync(rebuilder, app.Services);
+        var expected = new List<string> { "build", NormalizeProjectPath(projectPath) };
+        AddExpectedConfiguration(builder, expected);
+        expected.AddRange(expectedSwitches);
+        Assert.Equal(expected, arguments.Where(argument => !argument.StartsWith('@')));
     }
 }

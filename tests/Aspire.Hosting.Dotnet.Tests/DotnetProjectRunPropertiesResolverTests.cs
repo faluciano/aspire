@@ -53,6 +53,37 @@ public class DotnetProjectRunPropertiesResolverTests(ITestOutputHelper outputHel
 
     [Fact]
     [RequiresTools(["dotnet"])]
+    public async Task FailedResolutionReportsMsBuildErrorsInExceptionMessage()
+    {
+        using var workspace = TemporaryWorkspace.Create(outputHelper);
+        var projectPath = Path.Combine(workspace.Path, "Tool.csproj");
+        File.WriteAllText(projectPath, """
+            <Project>
+              <Target Name="ComputeRunArguments">
+                <Error Text="Unable to launch the required tool." />
+              </Target>
+            </Project>
+            """);
+
+        var exception = await Assert.ThrowsAsync<DistributedApplicationException>(() =>
+            DotnetProjectRunPropertiesResolver.ResolveAsync(
+                projectPath,
+                buildConfiguration: null,
+                new Dictionary<string, string>(),
+                removeInheritedMsBuildPaths: true,
+                workspace.Path,
+                new TestFileSystemService().TempDirectory,
+                NullLogger.Instance,
+                TestContext.Current.CancellationToken));
+
+        Assert.Equal(
+            $"dotnet msbuild failed with exit code 1 while resolving the run command for project '{projectPath}'.{Environment.NewLine}" +
+            $"{projectPath}(3,5): error : Unable to launch the required tool.",
+            exception.Message);
+    }
+
+    [Fact]
+    [RequiresTools(["dotnet"])]
     public async Task SuccessfulResolutionReadsDedicatedResultWhenMsBuildEmitsDiagnostics()
     {
         using var workspace = TemporaryWorkspace.Create(outputHelper);

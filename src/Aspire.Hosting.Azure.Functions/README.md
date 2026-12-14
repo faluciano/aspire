@@ -80,6 +80,13 @@ port) follows the Functions endpoint if it is renamed. If the endpoint is remove
 added with its original name (`http`, or `https` for a launch profile using HTTPS) is used instead;
 otherwise no listening address is configured.
 
+On Windows, Aspire-owned builds of .NET Functions projects, including Rebuild, don't reuse MSBuild processes
+(`-nodeReuse:false`), and other projects that share the same coordinated build don't either. The Functions worker
+SDK's build tasks keep the compiled assembly open after they run, so a reused MSBuild process would make the next
+build fail with `CS2012`. Starting MSBuild for every build adds about a second to each one. Builds that Aspire doesn't
+run, such as `dotnet build` in a terminal, can still leave the assembly open; `dotnet build-server shutdown --msbuild`
+releases it.
+
 **C# - TypeScript or JavaScript app directory**
 
 ```csharp

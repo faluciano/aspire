@@ -69,9 +69,12 @@ rebuild and restart the resource.
 On Windows, coordinated builds and rebuilds can reuse MSBuild workers within an AppHost run. Aspire gives each
 DCP run its own MSBuild handshake salt, so these builds normally cannot reuse workers from another run or an
 external build. This avoids builds connecting to workers that DCP is terminating at the end of a previous run,
-but it can increase warm-start time. Node reuse is not disabled. The handshake salt is an MSBuild implementation
-detail, not a security boundary. On Linux and macOS, MSBuild workers outlive DCP, so Aspire leaves the handshake
-salt unchanged; workers are shared with other builds and can be stopped with `dotnet build-server shutdown --msbuild`.
+but it can increase warm-start time. Node reuse stays enabled, except for builds of projects marked with
+`DisableMSBuildNodeReuseAnnotation`, such as Azure Functions projects (see
+[Authoring specialized .NET integrations](#authoring-specialized-net-integrations)). The handshake salt is an MSBuild
+implementation detail, not a security boundary. On Linux and macOS, MSBuild workers outlive DCP, so Aspire leaves the
+handshake salt unchanged; workers are shared with other builds and can be stopped with
+`dotnet build-server shutdown --msbuild`.
 
 Outside IDE sessions, processes that Aspire starts through DCP, including coordinated builds and rebuilds, don't
 inherit `MSBuildSDKsPath` or `MSBuildExtensionsPath` from the AppHost process. The .NET CLI exports both to the
@@ -529,6 +532,16 @@ Integrations that supply listening-address environment variables use experimenta
 explicit target-port environment variables, and composed `WithEndpointsInEnvironment` filters.
 This helper does not remove endpoints or change ingress. Preserve explicit environment values;
 callers opting out of automatic configuration must still configure an appropriate listening address.
+
+Integrations whose projects run MSBuild tasks that keep build outputs open after they finish (for example, by not
+disposing a file stream) add experimental `DisableMSBuildNodeReuseAnnotation` in the configuration callback. The
+.NET 11 SDK keeps MSBuild processes running between builds, so on Windows such a handle makes the next build of the
+project fail with `CS2012`. For a marked resource on Windows, Aspire passes `-nodeReuse:false` to the coordinated
+build that includes the project and to the resource's Rebuild command, so their MSBuild processes exit when the
+build finishes. Other projects in the same coordinated build share the setting, and every such build starts MSBuild
+from scratch, which makes it slower. The annotation has no effect on Linux and macOS, where open files don't prevent
+replacing build outputs, and doesn't change builds that an IDE runs. The Functions integration applies it to every
+.NET Functions project.
 
 An IDE must advertise the integration's own external-build contract before Aspire coordinates that
 integration's IDE build. Ordinary `project-with-external-build.v1` support is not sufficient for a

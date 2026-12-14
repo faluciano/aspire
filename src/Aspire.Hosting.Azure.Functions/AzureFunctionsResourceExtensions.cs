@@ -7,6 +7,7 @@
 using System.Text.Json.Serialization;
 using Aspire.Hosting.ApplicationModel;
 using Aspire.Hosting.Azure;
+using Aspire.Hosting.Dotnet;
 using Aspire.Hosting.Utils;
 using Aspire.Shared;
 
@@ -91,6 +92,10 @@ public static partial class AzureFunctionsProjectResourceExtensions
                     .WithIconName("Flash")
                     .WithAnnotation(new AzureFunctionsAnnotation())
                     .WithAnnotation(new AzureFunctionsHostStorageAnnotation(storage), ResourceAnnotationMutationBehavior.Replace)
+                    // The Functions worker SDK's build tasks keep the compiled assembly open after they run, which makes
+                    // the next build of the project fail on Windows when MSBuild processes are reused. Remove this once
+                    // the SDK releases the assembly: https://github.com/Azure/azure-functions-dotnet-worker/issues/3536
+                    .WithAnnotation(new DisableMSBuildNodeReuseAnnotation())
                     .WithFunctionsEnvironment(configureLegacyDefaults: false)
                     .WithFunctionsHttpEndpoint(followEndpointChanges: true);
 

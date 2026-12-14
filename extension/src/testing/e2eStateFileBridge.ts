@@ -2,8 +2,9 @@ import * as assert from 'assert';
 import * as fs from 'fs';
 import * as https from 'https';
 import * as path from 'path';
+import type { TLSSocket } from 'tls';
 import * as vscode from 'vscode';
-import { randomUUID } from 'crypto';
+import { randomUUID, X509Certificate } from 'crypto';
 import { WebSocket, type RawData } from 'ws';
 
 import { AspireExtensionContext } from '../AspireExtensionContext';
@@ -3024,22 +3025,36 @@ export async function withResourceTraffic<T>(
   extensionLogOutputChannel.info(`Resource debug E2E traffic target resolved for resource '${resourceName}'.`);
 
   const usesHttps = new URL(requestUrl).protocol === 'https:';
-  const trustedCertificate = usesHttps ? readE2eDevelopmentCertificate() : undefined;
+  const pinnedFingerprint = usesHttps ? readE2eDevelopmentCertificateFingerprint() : undefined;
   let driving = true;
-  let firstAttempt = true;
+  let firstResponse = true;
+  const reportedFailures = new Set<string>();
   const driver = (async () => {
     while (driving) {
       try {
         let statusCode: number | undefined;
         if (usesHttps) {
-          // fetch cannot take a per-request CA, so HTTPS traffic uses https.get. Trusting exactly the
-          // fixture's certificate keeps chain and host-name validation, so a server presenting any other
-          // certificate is still rejected.
+          // fetch cannot take per-request TLS options, so HTTPS traffic uses https.get.
           statusCode = await new Promise<number | undefined>((resolve, reject) => {
             const request = https.get(requestUrl, {
-              ca: trustedCertificate,
+              // The extension host runs on Electron, whose BoringSSL doesn't accept the ASP.NET Core development
+              // certificate as a `ca` trust anchor: it is a self-signed end-entity certificate whose key usage
+              // excludes certificate signing, so requests that pass it as `ca` fail with
+              // UNABLE_TO_VERIFY_LEAF_SIGNATURE and never reach the handler. OpenSSL, which the test process
+              // uses, accepts it. Instead of chain validation, accept only a server that presents exactly the
+              // exported certificate. The check runs when the response arrives; the request is a GET that
+              // only drives the handler.
+              ...(pinnedFingerprint ? { rejectUnauthorized: false } : {}),
               signal: AbortSignal.timeout(2000),
             }, response => {
+              if (pinnedFingerprint && (response.socket as TLSSocket).getPeerCertificate().fingerprint256 !== pinnedFingerprint) {
+                response.destroy();
+                reject(Object.assign(
+                  new Error('The resource presented a certificate other than the exported development certificate.'),
+                  { code: 'ERR_E2E_UNEXPECTED_CERTIFICATE' }));
+                return;
+              }
+
               response.once('error', reject);
               response.once('end', () => resolve(response.statusCode));
               response.resume();
@@ -3049,19 +3064,21 @@ export async function withResourceTraffic<T>(
         } else {
           statusCode = (await fetch(requestUrl, { signal: AbortSignal.timeout(2000) })).status;
         }
-        if (firstAttempt) {
-          firstAttempt = false;
+        if (firstResponse) {
+          firstResponse = false;
           extensionLogOutputChannel.info(`Resource debug E2E first traffic response for resource '${resourceName}': HTTP ${statusCode}.`);
         }
       }
       catch (error) {
-        if (firstAttempt) {
-          firstAttempt = false;
-          extensionLogOutputChannel.info(`Resource debug E2E first traffic attempt for resource '${resourceName}' failed: ${error instanceof Error ? error.name : typeof error}.`);
-        }
         // Connection refused until the server is listening, and aborted once a request parks on the
         // breakpoint. Neither says anything about whether the breakpoint bound, so both are ignored
-        // and the wait below is left to decide.
+        // and the wait below is left to decide. Each kind of failure is still logged once, so a failure
+        // that repeats until the timeout, such as a rejected certificate, shows up in the extension log.
+        const failure = (error as NodeJS.ErrnoException | undefined)?.code ?? (error instanceof Error ? error.name : typeof error);
+        if (!reportedFailures.has(failure)) {
+          reportedFailures.add(failure);
+          extensionLogOutputChannel.info(`Resource debug E2E traffic attempt for resource '${resourceName}' failed: ${failure}.`);
+        }
       }
 
       await delay(500);
@@ -3080,11 +3097,12 @@ export async function withResourceTraffic<T>(
 /**
  * HTTPS resources in the E2E AppHost, such as the Azure Functions host, serve the ASP.NET Core development
  * certificate, which clean machines and hosted runners do not trust. The runner exports its public PEM
- * before VS Code starts. When the export is unavailable, the default trust store applies.
+ * before VS Code starts, and resource traffic accepts only a server that presents exactly that certificate.
+ * When the export is unavailable, the default trust store applies.
  */
-function readE2eDevelopmentCertificate(): Buffer | undefined {
+function readE2eDevelopmentCertificateFingerprint(): string | undefined {
   const certificatePath = process.env.ASPIRE_EXTENSION_E2E_DEV_CERT_PATH;
-  return certificatePath ? fs.readFileSync(certificatePath) : undefined;
+  return certificatePath ? new X509Certificate(fs.readFileSync(certificatePath)).fingerprint256 : undefined;
 }
 
 async function resolveResourceRequestUrl(

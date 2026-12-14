@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import http = require('http');
 import https = require('https');
+import * as os from 'os';
 import * as path from 'path';
 import * as net from 'node:net';
 import * as vscode from 'vscode';
@@ -1282,11 +1283,20 @@ export const azureFunctionsDebuggerExtension: ResourceDebuggerExtension = {
                 initialContents: readJsonOutputFile(jsonOutputFile) ?? ''
             };
         } else {
-            const tempDirectory = fs.mkdtempSync(path.join(buildOutputPath, 'aspire-functions-worker-'));
+            // Keep this directory out of the Functions script root (the build output). The Functions host restarts when a
+            // directory appears in or disappears from the script root, and the restarted host sends its function loads
+            // to the same .NET isolated worker again, which rejects them ("A function with the id ... already exists"),
+            // so every invocation fails until the host exits:
+            // https://github.com/Azure/azure-functions-host/issues/12272
+            // Replicas sharing one output directory, and cleanup that Windows delays while Core Tools still holds the
+            // file, would otherwise change the root's directories while another host is running.
+            const tempDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'aspire-functions-worker-'));
             state.ownedTempDirectory = tempDirectory;
             const jsonOutputFile = path.join(tempDirectory, 'worker-startup.json');
             workerProcessIdDiscovery = { jsonOutputFile, initialContents: '' };
-            ownedJsonOutputFileArgument = path.relative(buildOutputPath, jsonOutputFile).split(path.sep).join('/');
+            // Core Tools accepts forward slashes on Windows too. They keep a typical temp path free of characters that
+            // need task-shell quoting, which some shells can't provide (see getFuncHostCommandLine).
+            ownedJsonOutputFileArgument = jsonOutputFile.split(path.sep).join('/');
         }
         if (launchOptions.debug) {
             ensureFlagEnabled(rawArgs, '--dotnet-isolated-debug');

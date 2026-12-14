@@ -1,4 +1,5 @@
 import * as assert from 'assert';
+import { X509Certificate } from 'crypto';
 import { EventEmitter } from 'events';
 import * as fs from 'fs';
 import * as http from 'http';
@@ -28,6 +29,8 @@ import { AspireTerminalProvider } from '../utils/AspireTerminalProvider';
 import * as cliPathModule from '../utils/cliPath';
 import * as configInfoProvider from '../utils/configInfoProvider';
 import { workspaceFolderCliPathTarget } from '../utils/cliPathVariables';
+import { extensionLogOutputChannel } from '../utils/logging';
+import { createSelfSignedCertAsync } from '../utils/security';
 import * as workspaceModule from '../utils/workspace';
 import { AspireAppHostTreeProvider } from '../views/AspireAppHostTreeProvider';
 import { EndpointUrlItem, ResourceItem } from '../views/treeItems/resourceItems';
@@ -195,30 +198,61 @@ suite('E2E state file bridge', () => {
         }));
     }
 
-    for (const exportsCertificate of [true, false]) {
-        test(`validates HTTPS breakpoint traffic ${exportsCertificate ? 'against the exported development certificate' : 'with the default trust store'}`, async () => {
-            const certificate = '-----BEGIN CERTIFICATE-----\nZml4dHVyZQ==\n-----END CERTIFICATE-----\n';
-            if (exportsCertificate) {
-                const certificatePath = path.join(runRoot, 'aspnetcore-dev-cert.pem');
-                fs.writeFileSync(certificatePath, certificate);
-                process.env.ASPIRE_EXTENSION_E2E_DEV_CERT_PATH = certificatePath;
-            }
-            else {
-                delete process.env.ASPIRE_EXTENSION_E2E_DEV_CERT_PATH;
-            }
+    test('validates HTTPS breakpoint traffic with the default trust store when no development certificate is exported', async () => {
+        delete process.env.ASPIRE_EXTENSION_E2E_DEV_CERT_PATH;
+        const request = new EventEmitter() as http.ClientRequest;
+        const response = new EventEmitter() as http.IncomingMessage;
+        response.statusCode = 200;
+        response.resume = () => {
+            queueMicrotask(() => response.emit('end'));
+            return response;
+        };
+        const get = sandbox.stub(https, 'get').callsFake((_url, _options, callback) => {
+            assert.ok(callback);
+            callback(response);
+            return request;
+        });
+        const fetch = sandbox.stub(globalThis, 'fetch');
+        const originalGlobalTls = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+
+        const hit = await withResourceTraffic('https://localhost:5001/base/proof', 'functions', async () => 'breakpoint');
+
+        assert.strictEqual(hit, 'breakpoint');
+        sinon.assert.calledOnce(get);
+        assert.strictEqual(get.firstCall.args[0], 'https://localhost:5001/base/proof');
+        const options = get.firstCall.args[1] as https.RequestOptions;
+        assert.strictEqual(options.ca, undefined);
+        assert.strictEqual(options.rejectUnauthorized, undefined);
+        assert.ok(options.signal instanceof AbortSignal);
+        sinon.assert.notCalled(fetch);
+        assert.strictEqual(process.env.NODE_TLS_REJECT_UNAUTHORIZED, originalGlobalTls);
+    });
+
+    for (const presentsExportedCertificate of [true, false]) {
+        test(`pins HTTPS breakpoint traffic to the exported development certificate and ${presentsExportedCertificate ? 'accepts it' : 'rejects another certificate'}`, async () => {
+            const certificate = (await createSelfSignedCertAsync()).cert;
+            const certificatePath = path.join(runRoot, 'aspnetcore-dev-cert.pem');
+            fs.writeFileSync(certificatePath, certificate);
+            process.env.ASPIRE_EXTENSION_E2E_DEV_CERT_PATH = certificatePath;
+            const presentedFingerprint = presentsExportedCertificate ? new X509Certificate(certificate).fingerprint256 : 'AA:BB:CC';
             const request = new EventEmitter() as http.ClientRequest;
             const response = new EventEmitter() as http.IncomingMessage;
             response.statusCode = 200;
-            response.resume = () => {
+            (response as { socket: unknown }).socket = { getPeerCertificate: () => ({ fingerprint256: presentedFingerprint }) };
+            const resume = sinon.spy(() => {
                 queueMicrotask(() => response.emit('end'));
                 return response;
-            };
+            });
+            const destroy = sinon.spy(() => response);
+            response.resume = resume;
+            response.destroy = destroy;
             const get = sandbox.stub(https, 'get').callsFake((_url, _options, callback) => {
                 assert.ok(callback);
                 callback(response);
                 return request;
             });
             const fetch = sandbox.stub(globalThis, 'fetch');
+            const log = sandbox.spy(extensionLogOutputChannel, 'info');
             const originalGlobalTls = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
 
             const hit = await withResourceTraffic('https://localhost:5001/base/proof', 'functions', async () => 'breakpoint');
@@ -227,9 +261,14 @@ suite('E2E state file bridge', () => {
             sinon.assert.calledOnce(get);
             assert.strictEqual(get.firstCall.args[0], 'https://localhost:5001/base/proof');
             const options = get.firstCall.args[1] as https.RequestOptions;
-            assert.deepStrictEqual(options.ca, exportsCertificate ? Buffer.from(certificate) : undefined);
-            assert.strictEqual(options.rejectUnauthorized, undefined);
+            assert.strictEqual(options.ca, undefined);
+            assert.strictEqual(options.rejectUnauthorized, false);
             assert.ok(options.signal instanceof AbortSignal);
+            assert.strictEqual(resume.called, presentsExportedCertificate);
+            assert.strictEqual(destroy.called, !presentsExportedCertificate);
+            assert.strictEqual(
+                log.calledWith(`Resource debug E2E traffic attempt for resource 'functions' failed: ERR_E2E_UNEXPECTED_CERTIFICATE.`),
+                !presentsExportedCertificate);
             sinon.assert.notCalled(fetch);
             assert.strictEqual(process.env.NODE_TLS_REJECT_UNAUTHORIZED, originalGlobalTls);
         });

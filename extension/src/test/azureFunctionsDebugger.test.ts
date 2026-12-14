@@ -20,8 +20,11 @@ import { extensionLogOutputChannel } from '../utils/logging';
 
 suite('Azure Functions Debugger Extension Tests', () => {
     const defaultBuildOutputPath = path.join('/workspace', 'FunctionsApp', 'bin', 'Debug', 'net10.0');
-    const defaultTempPath = path.join(defaultBuildOutputPath, 'aspire-functions-worker-test');
-    const defaultWorkerPidArgument = path.join('aspire-functions-worker-test', 'worker-startup.json').split(path.sep).join('/');
+    // fs.mkdtempSync is stubbed, so worker metadata fixtures use a fixed temp root instead of the machine's os.tmpdir().
+    const testTempRoot = path.join('/tmp', 'aspire-test-temp');
+    const defaultTempPath = path.join(testTempRoot, 'aspire-functions-worker-test');
+    const defaultWorkerPidArgument = path.join(defaultTempPath, 'worker-startup.json').split(path.sep).join('/');
+    const workerTempDirectoryPrefix = path.join(os.tmpdir(), 'aspire-functions-worker-');
     const defaultWorkerPid = 4343;
     let activateAzureFunctionsExtension: sinon.SinonStub;
     let fsMkdtempSync: sinon.SinonStub;
@@ -72,7 +75,7 @@ suite('Azure Functions Debugger Extension Tests', () => {
                         runWorkingDirectory: hostDirectory,
                     });
                     sinon.stub(fs, 'existsSync').callsFake(value => value === targetPath || value === hostDirectory);
-                    const ownedDirectory = path.join(hostDirectory, 'aspire-functions-worker-external');
+                    const ownedDirectory = path.join(testTempRoot, 'aspire-functions-worker-external');
                     fsMkdtempSync.returns(ownedDirectory);
                     const statusServer = await createFuncHostStatusServer(() => funcHostStatus);
                     const args = ['--port', String(statusServer.port), '--verbose'];
@@ -109,10 +112,10 @@ suite('Azure Functions Debugger Extension Tests', () => {
                                 ...args,
                                 ...(debug ? ['--dotnet-isolated-debug'] : []),
                                 '--enable-json-output',
-                                '--json-output-file', 'aspire-functions-worker-external/worker-startup.json',
+                                '--json-output-file', path.join(ownedDirectory, 'worker-startup.json').split(path.sep).join('/'),
                             ],
                         });
-                        sinon.assert.calledOnceWithExactly(fsMkdtempSync, path.join(hostDirectory, 'aspire-functions-worker-'));
+                        sinon.assert.calledOnceWithExactly(fsMkdtempSync, workerTempDirectoryPrefix);
                         if (debug) {
                             assert.strictEqual(resourceSession, undefined);
                             assert.strictEqual(debugConfiguration.type, 'coreclr');
@@ -163,7 +166,6 @@ suite('Azure Functions Debugger Extension Tests', () => {
                         sinon.stub(DotNetService.prototype, 'getDotNetProjectRunProperties').resolves(properties);
                         const build = sinon.stub(DotNetService.prototype, 'buildDotNetProject').resolves();
                         sinon.stub(fs, 'existsSync').returns(true);
-                        fsMkdtempSync.returns(path.join(hostDirectory, 'aspire-functions-worker-test'));
                         if (jsonOutput !== 'generated') {
                             fsReadFileSync.withArgs(path.resolve(hostDirectory, jsonPath), 'utf8')
                                 .onFirstCall().returns('')
@@ -215,7 +217,6 @@ suite('Azure Functions Debugger Extension Tests', () => {
                 runWorkingDirectory: hostDirectory,
             });
             sinon.stub(fs, 'existsSync').returns(true);
-            fsMkdtempSync.returns(path.join(hostDirectory, 'aspire-functions-worker-test'));
 
             try {
                 await externalBuildAzureFunctionsDebuggerExtension.createDebugSessionConfigurationCallback!(
@@ -291,7 +292,6 @@ suite('Azure Functions Debugger Extension Tests', () => {
                     runWorkingDirectory: hostDirectory,
                 });
                 sinon.stub(fs, 'existsSync').returns(true);
-                fsMkdtempSync.returns(path.join(hostDirectory, 'aspire-functions-worker-test'));
                 const launchConfiguration: AzureFunctionsExternalBuildLaunchConfiguration = {
                     ...createExternalBuildLaunchConfiguration(projectPath),
                     launch_profile_port: 7071,
@@ -389,7 +389,6 @@ suite('Azure Functions Debugger Extension Tests', () => {
                     runWorkingDirectory: hostDirectory,
                 });
                 sinon.stub(fs, 'existsSync').returns(true);
-                fsMkdtempSync.returns(path.join(hostDirectory, 'aspire-functions-worker-test'));
                 stubFuncHostStatusRequests(() => 'Running', () => { });
 
                 try {
@@ -1155,20 +1154,16 @@ ConvertTo-Json -Compress -InputObject @($args)
         }
     });
 
-    test('uses a relative forward-slash worker metadata path for an Aspire-owned cmd task argument', async () => {
+    test('creates Aspire-owned worker metadata outside the script root and passes a forward-slash path to a cmd task', async () => {
         const projectPath = path.join('/workspace', 'FunctionsApp', 'FunctionsApp.csproj');
         const targetPath = path.join('/workspace', 'Functions%!App', 'bin', 'Debug', 'net10.0', 'FunctionsApp.dll');
-        const buildOutputPath = path.dirname(targetPath);
-        const ownedMetadataDirectory = path.join(buildOutputPath, 'aspire-functions-worker-test');
-        const ownedMetadataFile = path.join(ownedMetadataDirectory, 'worker-startup.json');
-        const relativeMetadataFile = 'aspire-functions-worker-test/worker-startup.json';
+        const ownedMetadataFile = path.join(defaultTempPath, 'worker-startup.json');
         const debugConfiguration = createDebugConfiguration(projectPath);
 
         sinon.stub(DotNetService.prototype, 'getDotNetTargetPath').resolves(targetPath);
         sinon.stub(DotNetService.prototype, 'buildDotNetProject').resolves();
-        fsMkdtempSync.returns(ownedMetadataDirectory);
         fsReadFileSync.withArgs(ownedMetadataFile, 'utf8').returns(
-            `${JSON.stringify({ name: 'dotnet-worker-startup', workerProcessId: defaultWorkerPid })}\n`);
+            `${JSON.stringify({ name: 'dotnet-worker-startup', workerProcessId: 4545 })}\n`);
         stubTaskShell('win32', { path: 'C:\\Windows\\System32\\cmd.exe' });
 
         await azureFunctionsDebuggerExtension.createDebugSessionConfigurationCallback!(
@@ -1178,25 +1173,67 @@ ConvertTo-Json -Compress -InputObject @($args)
             createLaunchOptions(true),
             debugConfiguration);
 
+        // A directory created in the script root would restart the Functions host, so the folder comes from the OS temp
+        // directory. The output path, which cmd couldn't pass through, stays out of the argument.
+        sinon.assert.calledOnceWithExactly(fsMkdtempSync, workerTempDirectoryPrefix);
         const executedTask = taskHarness.getExecutedTask();
         assert.ok(executedTask);
+        assert.strictEqual((executedTask.execution as vscode.ShellExecution).options?.cwd, path.dirname(targetPath));
         assert.deepStrictEqual(executedTask.definition.args, [
             '--dotnet-isolated-debug',
             '--enable-json-output',
             '--json-output-file',
-            relativeMetadataFile
+            defaultWorkerPidArgument
         ]);
         assert.strictEqual(
             (executedTask.execution as vscode.ShellExecution).commandLine,
-            `func host start --dotnet-isolated-debug --enable-json-output --json-output-file ${relativeMetadataFile}`);
-        assert.strictEqual(path.resolve(buildOutputPath, relativeMetadataFile), path.resolve(ownedMetadataFile));
-        sinon.assert.calledOnceWithExactly(fsMkdtempSync, path.join(buildOutputPath, 'aspire-functions-worker-'));
+            `func host start --dotnet-isolated-debug --enable-json-output --json-output-file ${defaultWorkerPidArgument}`);
+        assert.strictEqual(path.resolve(defaultWorkerPidArgument), path.resolve(ownedMetadataFile));
+        assert.strictEqual(debugConfiguration.processId, '4545');
 
         cleanupRun('azure-functions-test-run');
         taskHarness.end(0);
         await new Promise<void>(resolve => setImmediate(resolve));
-        sinon.assert.calledOnceWithExactly(fsRmSync, ownedMetadataDirectory, { recursive: true, force: true });
+        sinon.assert.calledOnceWithExactly(fsRmSync, defaultTempPath, { recursive: true, force: true });
     });
+
+    for (const [platform, shellPath, quotedArgument] of [
+        ['win32', 'C:\\Windows\\System32\\cmd.exe', '"/tmp/aspire temp/aspire-functions-worker-test/worker-startup.json"'],
+        ['linux', '/bin/bash', `'/tmp/aspire temp/aspire-functions-worker-test/worker-startup.json'`],
+    ] as const) {
+        test(`quotes a worker metadata path containing spaces for a configured ${path.win32.basename(shellPath)} task shell`, async () => {
+            const projectPath = path.join('/workspace', 'FunctionsApp', 'FunctionsApp.csproj');
+            const targetPath = path.join('/workspace', 'FunctionsApp', 'bin', 'Debug', 'net10.0', 'FunctionsApp.dll');
+            const ownedMetadataDirectory = path.join('/tmp', 'aspire temp', 'aspire-functions-worker-test');
+
+            sinon.stub(DotNetService.prototype, 'getDotNetTargetPath').resolves(targetPath);
+            sinon.stub(DotNetService.prototype, 'buildDotNetProject').resolves();
+            fsMkdtempSync.returns(ownedMetadataDirectory);
+            stubTaskShell(platform, { path: shellPath });
+
+            await azureFunctionsDebuggerExtension.createDebugSessionConfigurationCallback!(
+                createLaunchConfiguration(projectPath),
+                [],
+                [],
+                createLaunchOptions(true),
+                createDebugConfiguration(projectPath));
+
+            const executedTask = taskHarness.getExecutedTask();
+            assert.ok(executedTask);
+            assert.deepStrictEqual(executedTask.definition.args, [
+                '--dotnet-isolated-debug',
+                '--enable-json-output',
+                '--json-output-file',
+                '/tmp/aspire temp/aspire-functions-worker-test/worker-startup.json'
+            ]);
+            assert.strictEqual(
+                (executedTask.execution as vscode.ShellExecution).commandLine,
+                `func host start --dotnet-isolated-debug --enable-json-output --json-output-file ${quotedArgument}`);
+
+            cleanupRun('azure-functions-test-run');
+            taskHarness.end(0);
+        });
+    }
 
     for (const shell of ['bash', 'dash', 'ash']) {
         test(`quotes backslashes and apostrophes for a configured ${shell} task shell`, async () => {
@@ -1574,10 +1611,9 @@ ConvertTo-Json -Compress -InputObject @($args)
     test('configures coreclr attach from the latest worker startup JSON and cleans the debug temp directory', async () => {
         const projectPath = path.join('/workspace', 'FunctionsApp', 'FunctionsApp.csproj');
         const targetPath = path.join('/workspace', 'FunctionsApp', 'bin', 'Debug', 'net10.0', 'FunctionsApp.dll');
-        const buildOutputPath = path.dirname(targetPath);
-        const debugTempPath = path.join(buildOutputPath, 'aspire-functions-worker-abc123');
+        const debugTempPath = path.join(testTempRoot, 'aspire-functions-worker-abc123');
         const workerPidPath = path.join(debugTempPath, 'worker-startup.json');
-        const workerPidArgument = path.relative(buildOutputPath, workerPidPath).split(path.sep).join('/');
+        const workerPidArgument = workerPidPath.split(path.sep).join('/');
         const getDotNetTargetPath = sinon.stub(DotNetService.prototype, 'getDotNetTargetPath').resolves(targetPath);
         const buildDotNetProject = sinon.stub(DotNetService.prototype, 'buildDotNetProject').resolves();
         fsMkdtempSync.returns(debugTempPath);
@@ -1600,7 +1636,7 @@ ConvertTo-Json -Compress -InputObject @($args)
         assert.ok(getDotNetTargetPath.calledOnceWith(projectPath));
         assert.ok(buildDotNetProject.calledOnceWith(projectPath));
         assert.ok(buildDotNetProject.calledOnceWith(projectPath));
-        sinon.assert.calledOnceWithExactly(fsMkdtempSync, path.join(buildOutputPath, 'aspire-functions-worker-'));
+        sinon.assert.calledOnceWithExactly(fsMkdtempSync, workerTempDirectoryPrefix);
         assert.deepStrictEqual(taskHarness.getExecutedTask()?.definition, {
             type: 'func',
             command: 'host start',
@@ -1628,8 +1664,7 @@ ConvertTo-Json -Compress -InputObject @($args)
         test(`rejects invalid Azure Functions worker process ID '${processId}'`, async () => {
             const projectPath = path.join('/workspace', 'FunctionsApp', 'FunctionsApp.csproj');
             const targetPath = path.join('/workspace', 'FunctionsApp', 'bin', 'Debug', 'net10.0', 'FunctionsApp.dll');
-            const buildOutputPath = path.dirname(targetPath);
-            const debugTempPath = path.join(buildOutputPath, 'aspire-functions-worker-invalid');
+            const debugTempPath = path.join(testTempRoot, 'aspire-functions-worker-invalid');
             const workerPidPath = path.join(debugTempPath, 'worker-startup.json');
             sinon.stub(DotNetService.prototype, 'getDotNetTargetPath').resolves(targetPath);
             sinon.stub(DotNetService.prototype, 'buildDotNetProject').resolves();
@@ -1652,8 +1687,7 @@ ConvertTo-Json -Compress -InputObject @($args)
     test('continues run cleanup and retries when debug temp directory removal fails', async () => {
         const projectPath = path.join('/workspace', 'FunctionsApp', 'FunctionsApp.csproj');
         const targetPath = path.join('/workspace', 'FunctionsApp', 'bin', 'Debug', 'net10.0', 'FunctionsApp.dll');
-        const buildOutputPath = path.dirname(targetPath);
-        const debugTempPath = path.join(buildOutputPath, 'aspire-functions-worker-retry');
+        const debugTempPath = path.join(testTempRoot, 'aspire-functions-worker-retry');
         const workerPidPath = path.join(debugTempPath, 'worker-startup.json');
         sinon.stub(DotNetService.prototype, 'getDotNetTargetPath').resolves(targetPath);
         sinon.stub(DotNetService.prototype, 'buildDotNetProject').resolves();
@@ -1711,8 +1745,7 @@ ConvertTo-Json -Compress -InputObject @($args)
     test('bounds debug temp directory retries and makes a final post-shutdown attempt', async () => {
         const projectPath = path.join('/workspace', 'FunctionsApp', 'FunctionsApp.csproj');
         const targetPath = path.join('/workspace', 'FunctionsApp', 'bin', 'Debug', 'net10.0', 'FunctionsApp.dll');
-        const buildOutputPath = path.dirname(targetPath);
-        const debugTempPath = path.join(buildOutputPath, 'aspire-functions-worker-busy');
+        const debugTempPath = path.join(testTempRoot, 'aspire-functions-worker-busy');
         const workerPidPath = path.join(debugTempPath, 'worker-startup.json');
         sinon.stub(DotNetService.prototype, 'getDotNetTargetPath').resolves(targetPath);
         sinon.stub(DotNetService.prototype, 'buildDotNetProject').resolves();
