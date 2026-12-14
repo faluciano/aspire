@@ -19,8 +19,9 @@ using System.Text;
 //                                 ignoring case, in ordinal order.
 //   worker <directory>            the child that tree starts: writes its identity and runs until it is ended.
 // An identity is "<pid>:<start time in Unix milliseconds>", written to <directory>/<role>.id through a temporary file
-// that is renamed, so a reader never sees a partial one. Every mode ignores stop signals, as the watcher ignores DCP's
-// stop request. On Windows that includes CTRL+C, which reaches every process attached to the console.
+// that is renamed, so a reader never sees a partial one. Every mode ignores stop signals, as the watcher does for web
+// projects while its standard input is redirected. On Windows that includes CTRL+C, which reaches every process
+// attached to the console.
 var ignoredStopSignals = IgnoreStopSignals();
 try
 {

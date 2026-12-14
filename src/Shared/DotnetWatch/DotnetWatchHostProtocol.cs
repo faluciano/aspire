@@ -44,10 +44,12 @@ internal static class DotnetWatchHostProtocol
     /// <see cref="ArgumentSeparator"/> are passed to the executable unchanged.
     /// </summary>
     /// <remarks>
-    /// The watcher handles CTRL+C only when its standard input is a console
+    /// The watcher stops the services it launched only on CTRL+C from a console
     /// (<see href="https://github.com/dotnet/dotnet/blob/d203efbcc95e6e682202de9bfe890a1bfd20a3f9/src/sdk/src/Dotnet.Watch/Watch/UI/PhysicalConsole.cs#L20-L27"/>),
-    /// and DCP redirects standard input, so the watcher ignores DCP's stop request and can still relaunch services
-    /// until DCP kills it. <c>server</c> contains the watcher's process tree, ends the tree shortly after a stop request
+    /// and DCP redirects its standard input. A stop signal then either leaves the watcher running, still relaunching
+    /// services until DCP kills it (with web projects, whose browser refresh server consumes SIGTERM and SIGINT), or
+    /// ends the watcher without stopping its services (<see href="https://github.com/dotnet/sdk/issues/57561"/>).
+    /// <c>server</c> contains the watcher's process tree, ends the tree shortly after a stop request
     /// (<see cref="ServerShutdownGraceVariable"/>), and reports when no process of the tree is left
     /// (<see cref="CleanupMarkerVariable"/>).
     /// </remarks>
@@ -72,7 +74,7 @@ internal static class DotnetWatchHostProtocol
     /// The watcher creates one browser refresh server per web project and hands it to concurrent launches before it
     /// has started, so a replica that launches while the project's first launch is still starting fails with
     /// "Server not started"
-    /// (<see href="https://github.com/dotnet/dotnet/blob/d203efbcc95e6e682202de9bfe890a1bfd20a3f9/src/sdk/src/Dotnet.Watch/Watch/Browser/BrowserRefreshServerFactory.cs#L56-L81"/>).
+    /// (<see href="https://github.com/dotnet/sdk/issues/57568"/>).
     /// </remarks>
     public const string LaunchGateOption = "--launch-gate";
 
@@ -83,7 +85,8 @@ internal static class DotnetWatchHostProtocol
     /// The watcher runs <c>dotnet run</c> in the entry point's directory, and its launch request has no
     /// working-directory field
     /// (<see href="https://github.com/dotnet/dotnet/blob/d203efbcc95e6e682202de9bfe890a1bfd20a3f9/src/sdk/src/Dotnet.Watch/Watch.Aspire/Server/ProcessLauncherFactory.cs#L299-L313"/>),
-    /// so the proxy passes the directory to <c>dotnet run</c> as <c>-p:RunWorkingDirectory</c>.
+    /// so the proxy passes the directory as <c>-p:RunWorkingDirectory</c> in the request's application arguments,
+    /// which the watcher forwards to <c>dotnet run</c> by contract.
     /// </remarks>
     public const string WorkingDirectoryOption = "--working-directory";
 
@@ -124,7 +127,9 @@ internal static class DotnetWatchHostProtocol
     /// </summary>
     /// <remarks>
     /// Services inherit the watcher's process environment, including variables that only configure the watcher and
-    /// its builds (<see href="https://github.com/dotnet/dotnet/blob/d203efbcc95e6e682202de9bfe890a1bfd20a3f9/src/sdk/src/Dotnet.Watch/Watch.Aspire/Program.cs#L11-L17"/>).
+    /// its builds (<see href="https://github.com/dotnet/dotnet/blob/d203efbcc95e6e682202de9bfe890a1bfd20a3f9/src/sdk/src/Dotnet.Watch/Watch.Aspire/Program.cs#L11-L17"/>),
+    /// until the watcher can launch them with only the variables that the caller lists
+    /// (<see href="https://github.com/dotnet/sdk/issues/57520"/>).
     /// The resets travel in the launch request with the forwarded variables. A removal is sent as an empty value,
     /// because the hot reload agent applies values with <c>Environment.SetEnvironmentVariable</c>, which removes a
     /// variable that is set to an empty string
@@ -144,8 +149,9 @@ internal static class DotnetWatchHostProtocol
     /// </summary>
     /// <remarks>
     /// <para>
-    /// The watcher does not report whether the services it launched have exited, and deleting files that a surviving
-    /// process still uses fails on Windows. The server writes <see cref="CleanupMarkerContent"/> to a temporary file in
+    /// The watcher does not report whether the services it launched have exited
+    /// (<see href="https://github.com/dotnet/sdk/issues/57561"/>), and deleting files that a surviving process still
+    /// uses fails on Windows. The server writes <see cref="CleanupMarkerContent"/> to a temporary file in
     /// the marker's directory and renames it, so a reader never sees a partial file. It writes the marker on every exit
     /// path on which no process of the tree can be left, including invalid command lines and launch failures, and
     /// writes nothing when it cannot verify the cleanup (<see cref="CleanupFailedExitCode"/>).
@@ -193,7 +199,8 @@ internal static class DotnetWatchHostProtocol
     /// slow machines and in tests.
     /// </summary>
     /// <remarks>
-    /// The server sends the watcher no signal, because the watcher would ignore it (<see cref="ServerCommand"/>).
+    /// The server sends the watcher no signal, because a signal would not make it stop its services
+    /// (<see cref="ServerCommand"/>).
     /// During the grace period the watcher ends the services whose proxies have disconnected
     /// (<see href="https://github.com/dotnet/dotnet/blob/d203efbcc95e6e682202de9bfe890a1bfd20a3f9/src/sdk/src/Dotnet.Watch/Watch.Aspire/Server/ProcessLauncherFactory.cs#L184-L200"/>).
     /// </remarks>
@@ -206,7 +213,7 @@ internal static class DotnetWatchHostProtocol
 
     // Exit codes follow BSD sysexits (https://man.freebsd.org/cgi/man.cgi?query=sysexits). The resource pipe acknowledges a
     // launch request before the launch and never carries the application's exit status
-    // (https://github.com/dotnet/dotnet/blob/d203efbcc95e6e682202de9bfe890a1bfd20a3f9/src/sdk/src/Dotnet.Watch/Watch.Aspire/Server/ProcessLauncherFactory.cs#L107-L122),
+    // (https://github.com/dotnet/sdk/issues/57562),
     // so no proxy exit code claims that the application succeeded. Apart from the codes below, server exits with the
     // watcher's own exit code, so a watcher that itself exits with one of them cannot be told apart from the server.
 

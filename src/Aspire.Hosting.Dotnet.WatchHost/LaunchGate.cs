@@ -13,7 +13,7 @@ namespace Aspire.Hosting.Dotnet.WatchHost;
 /// <para>
 /// The watcher creates one browser refresh server per web project and hands it to a concurrent launch before the first
 /// launch has started it, so that launch fails with "Server not started"
-/// (<see href="https://github.com/dotnet/dotnet/blob/d203efbcc95e6e682202de9bfe890a1bfd20a3f9/src/sdk/src/Dotnet.Watch/Watch/Browser/BrowserRefreshServerFactory.cs#L56-L81"/>).
+/// (<see href="https://github.com/dotnet/sdk/issues/57568"/>).
 /// The caller creates a marker file once the watcher has started the project. Until then, each proxy holds a named
 /// mutex derived from the marker path from its launch request until the marker exists or its connection ends.
 /// </para>

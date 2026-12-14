@@ -20,9 +20,10 @@ namespace Aspire.Hosting.Dotnet.WatchHost;
 /// where <c>&lt;dotnet&gt;</c> is the <c>dotnet</c> executable of the .NET installation that runs the watcher.
 /// </para>
 /// <para>
-/// The watcher ignores DCP's stop request (see <see cref="Aspire.Shared.DotnetWatch.DotnetWatchHostProtocol.ServerCommand"/>),
-/// so a stop request to this host starts a bounded shutdown instead: the watcher gets a grace period to end the
-/// services whose proxies have disconnected, and then its whole process tree is ended.
+/// A stop signal would not make the watcher stop the services it launched (see
+/// <see cref="Aspire.Shared.DotnetWatch.DotnetWatchHostProtocol.ServerCommand"/>), so a stop request to this host starts
+/// a bounded shutdown instead: the watcher gets a grace period to end the services whose proxies have disconnected,
+/// and then its whole process tree is ended.
 /// </para>
 /// <para>
 /// The watcher runs under the shared process supervisor (<see cref="ProcessSupervisor"/>): this assembly re-executed as
@@ -199,7 +200,8 @@ internal static class ServerHost
                 graceWindow.CancelAfter(shutdownGrace);
                 return graceWindow.Token;
             },
-            // The watcher would ignore a signal, so none is sent. ChildProcess ends the tree when the grace period is over.
+            // A signal would not make the watcher stop its services (see ServerCommand), so none is sent.
+            // ChildProcess ends the tree when the grace period is over.
             RequestGracefulShutdownAsync = static (_, _) => Task.CompletedTask,
             StandardOutputCallback = output.WriteLine,
             StandardErrorCallback = error.WriteLine,

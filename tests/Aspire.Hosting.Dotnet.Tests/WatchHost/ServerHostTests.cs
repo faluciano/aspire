@@ -119,7 +119,8 @@ public class ServerHostTests(ITestOutputHelper outputHelper)
         var marker = Path.Combine(workspace.Path, "cleanup");
         var identities = workspace.CreateDirectory("identities").FullName;
 
-        // The fake watcher ignores the stop request, as the watcher does, and has a worker child of its own.
+        // The fake watcher ignores the stop request, as the watcher does for web projects, and has a worker child of
+        // its own.
         using var host = WatchHostProcess.Start(
             ["server", "--", .. WatchHostProcess.FakeWatcher("tree", identities)],
             new() { [CleanupMarkerVariable] = marker, [ShutdownGraceVariable] = "200" });

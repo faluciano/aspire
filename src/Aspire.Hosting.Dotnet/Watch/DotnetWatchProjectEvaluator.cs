@@ -38,6 +38,11 @@ internal interface IDotnetWatchProjectEvaluator
 /// </summary>
 /// <remarks>
 /// <para>
+/// The watcher doesn't report the project graph that it evaluates (<see href="https://github.com/dotnet/sdk/issues/57572"/>),
+/// and it takes build properties only from its environment (<see href="https://github.com/dotnet/sdk/issues/57535"/>), so
+/// Aspire evaluates watched graphs itself, with the environment that the watcher gets, and checks the values it passes.
+/// </para>
+/// <para>
 /// Each request starts at most two processes. A query from the request's <see cref="DotnetWatchEvaluationRequest.SdkSelectionDirectory"/>
 /// asks <c>dotnet</c> which SDK and <c>dotnet</c> executable it selects there; its result is cached for the evaluator's
 /// lifetime by the <c>dotnet</c> executable that runs the query, the content of the <c>global.json</c> that applies, and

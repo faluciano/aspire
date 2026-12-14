@@ -97,12 +97,13 @@ internal static class ResourceLaunchRequest
     /// Gets the <c>dotnet run</c> options that precede the application arguments.
     /// </summary>
     /// <remarks>
-    /// The watcher runs <c>dotnet run</c> in the entry point's directory without naming the entry point, and adds the
-    /// request's <c>ApplicationArguments</c> to that command line
+    /// The watcher runs <c>dotnet run</c> in the entry point's directory without naming the entry point, and forwards
+    /// the request's <c>ApplicationArguments</c> to that command line, which is the <c>resource</c> command's contract
     /// (<see href="https://github.com/dotnet/dotnet/blob/d203efbcc95e6e682202de9bfe890a1bfd20a3f9/src/sdk/src/Dotnet.Watch/Watch.Aspire/Server/ProcessLauncherFactory.cs#L299-L348"/>).
-    /// That fails when the directory holds more than one project, and never finds a file-based app's <c>.cs</c> file,
-    /// so the options name the entry point with <c>--project</c> or <c>--file</c>. The request has no working-directory
-    /// field, so a working directory becomes <c>-p:RunWorkingDirectory</c>.
+    /// Without a project or file, <c>dotnet run</c> fails when the directory holds more than one project, and never
+    /// finds a file-based app's <c>.cs</c> file, so the options name the entry point with <c>--project</c> or
+    /// <c>--file</c>. The request has no working-directory field, so a working directory becomes
+    /// <c>-p:RunWorkingDirectory</c>.
     /// </remarks>
     internal static List<string> GetRunOptions(string entryPoint, string? workingDirectory, IReadOnlyDictionary<string, string> forwardedEnvironment)
     {
@@ -176,7 +177,7 @@ internal static class ResourceLaunchRequest
             ["ApplicationArguments"] = arguments,
             ["EnvironmentVariables"] = variables,
             // The watcher reads LaunchProfileName as an Optional<string?> and fails on JSON null
-            // (https://github.com/dotnet/dotnet/blob/d203efbcc95e6e682202de9bfe890a1bfd20a3f9/src/sdk/src/Dotnet.Watch/Watch.Aspire/Resource/LaunchResourceRequest.cs#L13),
+            // (https://github.com/dotnet/sdk/issues/57562),
             // so the "no value" object form asks it to run without a launch profile: Aspire has already applied the
             // launch profile's settings to the service's environment and arguments.
             ["LaunchProfileName"] = new JsonObject { ["HasValue"] = false, ["Value"] = null },

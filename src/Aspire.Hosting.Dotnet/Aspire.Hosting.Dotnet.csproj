@@ -26,8 +26,9 @@
   </ItemGroup>
 
   <!-- .NET watchers, one per supported SDK major (pinned in eng/Versions.props), shipped like DCP: the tool package can't
-       be a PackageReference (NU1212), so PackageDownload fetches it at restore, and the targets imported below repack it
-       under tools/dotnet-watch/<SDK major>/. ToolTargetFramework is the package's tools/<tfm>/ folder. -->
+       be a PackageReference (NU1212; https://github.com/dotnet/sdk/issues/57571), so PackageDownload fetches it at
+       restore, and the targets imported below repack it under tools/dotnet-watch/<SDK major>/. ToolTargetFramework is
+       the package's tools/<tfm>/ folder. -->
   <ItemGroup>
     <PackageDownload Include="Microsoft.DotNet.HotReload.Watch.Aspire"
                      Version="[$(MicrosoftDotNetHotReloadWatchAspireSdk10Version)];[$(MicrosoftDotNetHotReloadWatchAspireSdk11Version)]" />
