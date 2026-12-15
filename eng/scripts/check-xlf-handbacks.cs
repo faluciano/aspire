@@ -313,7 +313,15 @@ static IEnumerable<string> Validate(Entry entry)
 
     var sourceLinks = LinkTargets(entry.Source).Order(StringComparer.Ordinal).ToArray();
     var targetLinks = LinkTargets(translation).Order(StringComparer.Ordinal).ToArray();
-    if (!linksDropped && !linksVerified && !sourceLinks.SequenceEqual(targetLinks, StringComparer.Ordinal))
+    // A verified import only vouches for the links VS Code renders, so still compare the rest:
+    // an unclosed "[Usuń](command:y" shows as literal text, and VS Code's regex stops at the first
+    // ')' in "https://example.com/a_(b)c". Only an added title ("Dodaj") is allowed.
+    if (linksVerified)
+    {
+        targetLinks = targetLinks.Select(link => link.EndsWith(Tokens.IncompleteLink, StringComparison.Ordinal) ? link : Tokens.LinkTitle.Replace(link, "")).Order(StringComparer.Ordinal).ToArray();
+    }
+
+    if (!linksDropped && !sourceLinks.SequenceEqual(targetLinks, StringComparer.Ordinal))
     {
         yield return $"link targets differ from source; expected {Describe(sourceLinks)}, found {Describe(targetLinks)}.";
     }
@@ -536,18 +544,24 @@ static bool Escaped(string text, int index)
 // so "````" isn't closed by "```". https://spec.commonmark.org/0.31.2/#fenced-code-blocks
 // Counting fence lines isn't enough: "```fin" can't close a block, so two blocks with the prose
 // between them become one. Count the blocks that close, and whether one is left open.
+// A closing fence may be indented up to 3 spaces relative to its container. Messages don't
+// carry the container, so measure from the opening fence: in "- Run:\n\n    ```bash" the
+// list item's fence is indented 4 spaces and its closer may be indented 4 to 7.
 static (int Count, bool Open) CodeBlocks(string text)
 {
     var open = 0;
+    var openIndent = 0;
     var count = 0;
     foreach (Match fence in Tokens.Fence.Matches(text))
     {
         var length = fence.Groups["run"].Length;
+        var indent = fence.Groups["indent"].Length;
         if (open == 0)
         {
             open = length;
+            openIndent = indent;
         }
-        else if (length >= open && fence.Groups["info"].Value.Trim().Length == 0)
+        else if (length >= open && indent <= openIndent + 3 && fence.Groups["info"].Value.Trim().Length == 0)
         {
             open = 0;
             count++;
@@ -561,7 +575,7 @@ static int EmptyLinkLabels(string text) =>
     LinkSpans(text).Count(link => link.Complete && text[(link.LabelStart + 1)..(link.Start - 2)].Trim().Length == 0);
 
 static IEnumerable<string> LinkTargets(string text) =>
-    LinkSpans(text).Select(link => link.Complete ? text[link.Start..link.End] : $"{text[link.Start..link.End]} (incomplete link)");
+    LinkSpans(text).Select(link => link.Complete ? text[link.Start..link.End] : text[link.Start..link.End] + Tokens.IncompleteLink);
 
 static string WithoutLinkTargets(string text)
 {
@@ -696,7 +710,7 @@ static class VsCodeImport
     private static readonly char[] s_spaceChars = "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff".ToCharArray();
 
     // VS Code's parseLinkedText regex (src/vs/base/common/linkedText.ts), applied per line.
-    private static readonly Regex s_rendered = new($$"""\[([^\]]+)\]\(((?:https?://|command:|file:){{NotSpaceOrParen}}+)(?: (["'])([^\n\r\u2028\u2029]+?)(\3))?\)""", RegexOptions.IgnoreCase);
+    private static readonly Regex s_rendered = new($$"""\[([^\]]+)\]\(((?:https?://|command:|file:){{NotSpaceOrParen}}+)(?: (["'])([^\n\r\u2028\u2029]+?)(\3))?\)""", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     // Repair candidates also accept full-width brackets and whitespace before '(', for example
     // "[Dodaj] (polecenie:aspire-vscode.add)" or "［追加］（command：aspire-vscode.add）".
@@ -804,7 +818,13 @@ static class Tokens
 
     // An opening or closing ``` (or longer) fence line in Markdown, for example "```bash" or "````".
     // A fence can be indented by up to three spaces; with four it's indented code, not a fence.
-    public static readonly Regex Fence = new(@"^ {0,3}(?<run>```+)(?<info>[^\r\n]*)", RegexOptions.Multiline);
+    public const string IncompleteLink = " (incomplete link)";
+
+    // A Markdown link title after the destination: [Dodaj](command:x "Dodaj"), 'Dodaj' or (Dodaj).
+    // https://spec.commonmark.org/0.31.2/#link-title
+    public static readonly Regex LinkTitle = new(@"\s+(?:""[^""]*""|'[^']*'|\([^()]*\))$");
+
+    public static readonly Regex Fence = new(@"^(?<indent> *)(?<run>```+)(?<info>[^\r\n]*)", RegexOptions.Multiline);
 
     public static readonly Regex Brackets = new(@"\[\[|\]\]|\[(?<tag>[^\[\]\r\n]*)\]");
 }
