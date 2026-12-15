@@ -4,7 +4,7 @@
 extern alias HostingDotnet;
 extern alias HostingCore;
 
-#pragma warning disable ASPIREEXTENSION001, ASPIREPROJECTS001
+#pragma warning disable ASPIREEXTENSION001, ASPIREPROJECTS001, ASPIREWATCH001
 
 using System.IO.Compression;
 using System.Reflection;
@@ -1171,8 +1171,9 @@ public class DotnetProjectBuildCoordinatorTests(ITestOutputHelper outputHelper)
     [InlineData(true)]
     public void CoordinatedBuildIsIndependentOfWatchMode(bool watchEnabled)
     {
-        using var builder = TestDistributedApplicationBuilder.Create(DistributedApplicationOperation.Run);
-        builder.Configuration["AppHost:Run:DefaultResourceWatchEnabled"] = watchEnabled.ToString();
+        // The run configuration is resolved when the builder is created, so the setting has to be passed then.
+        using var builder = TestDistributedApplicationBuilder.Create($"AppHost:Run:DefaultResourceWatchEnabled={watchEnabled}");
+        Assert.Equal(watchEnabled, builder.ExecutionContext.RunConfiguration.DefaultResourceWatchEnabled);
 
         var project = builder.AddDotnetProject("api", "Api.csproj", options => options.ExcludeLaunchProfile = true)
             .WithReplicas(2);

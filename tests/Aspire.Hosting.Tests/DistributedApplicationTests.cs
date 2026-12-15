@@ -17,6 +17,7 @@ using Aspire.Hosting.Dcp.Model;
 using Aspire.Hosting.Eventing;
 using Aspire.Hosting.Lifecycle;
 using Aspire.Hosting.Orchestrator;
+using Aspire.Hosting.Pipelines;
 using Aspire.Hosting.Redis;
 using Aspire.Hosting.Testing;
 using Aspire.Hosting.Testing.Tests;
@@ -93,6 +94,66 @@ public class DistributedApplicationTests
         await run.DefaultTimeout();
 
         Assert.Equal(["start", "stop", "dispose"], started.Events);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DisposingAnApplicationWhileItsStartupHooksRunCancelsThem(bool inPipelineStep)
+    {
+        // The owner of an application, such as the remote AppHost host, can dispose it while startup hooks run, and a
+        // guest's run passes no token of its own. The disposal waits for the run, which cancels the hooks rather than
+        // wait for them to finish on their own, and ends as a stop. A canceled pipeline step fails with an exception
+        // that wraps the cancellation, which doesn't fail the run either.
+        using var builder = TestDistributedApplicationBuilder.Create(_testOutputHelper);
+        var hookStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task WaitForCancellationAsync(CancellationToken cancellationToken)
+        {
+            hookStarted.TrySetResult();
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+        }
+        if (inPipelineStep)
+        {
+            builder.Pipeline.AddStep("wait-for-cancellation", context => WaitForCancellationAsync(context.CancellationToken), requiredBy: WellKnownPipelineSteps.BeforeStart);
+        }
+        else
+        {
+            builder.Eventing.Subscribe<BeforeStartEvent>((_, cancellationToken) => WaitForCancellationAsync(cancellationToken));
+        }
+        var app = builder.Build();
+
+        var run = app.RunAsync(CancellationToken.None);
+        await hookStarted.Task.DefaultTimeout(TestConstants.DefaultOrchestratorTestTimeout);
+        await app.DisposeAsync().AsTask().DefaultTimeout();
+        await run.DefaultTimeout();
+    }
+
+    [Fact]
+    public async Task StoppingAnApplicationCancelsTheTokenThatItsStartupHooksKeep()
+    {
+        // Startup code can keep the token that it gets, for example to cancel work that it starts in the background when
+        // the application stops, as database migrations on startup do.
+        using var builder = TestDistributedApplicationBuilder.Create(_testOutputHelper);
+        var blocked = new RecordingHostedService { BlockStart = true };
+        builder.Services.RemoveAll<IHostedService>();
+        builder.Services.AddSingleton<IHostedService>(_ => blocked);
+        var hookToken = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        builder.Eventing.Subscribe<BeforeStartEvent>((_, cancellationToken) =>
+        {
+            hookToken.TrySetResult(cancellationToken);
+            return Task.CompletedTask;
+        });
+        var app = builder.Build();
+
+        var run = app.RunAsync(CancellationToken.None);
+        await blocked.Starting.Task.DefaultTimeout(TestConstants.DefaultOrchestratorTestTimeout);
+        var token = await hookToken.Task.DefaultTimeout();
+        Assert.False(token.IsCancellationRequested);
+
+        await app.DisposeAsync().AsTask().DefaultTimeout();
+        await run.DefaultTimeout();
+
+        Assert.True(token.IsCancellationRequested);
     }
 
     [Fact]

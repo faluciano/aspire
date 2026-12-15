@@ -114,7 +114,6 @@ internal sealed class DcpResourceWatcher : IConsoleLogsService, IAsyncDisposable
                 PreviousState: status.State,
                 snapshotFactory)
             {
-                IsOrchestratorObservation = true,
                 IsCurrent = isCurrent
             });
         }
@@ -125,6 +124,11 @@ internal sealed class DcpResourceWatcher : IConsoleLogsService, IAsyncDisposable
     {
         return _logStreams.TryGetValue(resourceName, out var logStream) ? logStream.Task : null;
     }
+
+    // Internal for testing. The watcher records an object before it publishes DCP's report of it, so a change published
+    // while this is false isn't one of DCP's reports.
+    internal bool HasObservedResource(string resourceName) =>
+        _resourceState.ContainersMap.ContainsKey(resourceName) || _resourceState.ExecutablesMap.ContainsKey(resourceName);
 
     // Internal for testing.
     internal bool HasLogStreamPendingDeduplication(string resourceName)
@@ -462,10 +466,7 @@ internal sealed class DcpResourceWatcher : IConsoleLogsService, IAsyncDisposable
 
                         publishTask = _executorEvents.PublishAsync(new OnResourceChangedContext(_shutdownToken, resourceType, appModelResource, resource.Metadata.Name, status,
                             resourceChange == ResourceChangeResult.Replaced ? null : previousState,
-                            s => snapshotFactory(resource, s))
-                        {
-                            IsOrchestratorObservation = true
-                        });
+                            s => snapshotFactory(resource, s)));
                     }
 
                     await publishTask.ConfigureAwait(false);
@@ -1097,10 +1098,7 @@ internal sealed class DcpResourceWatcher : IConsoleLogsService, IAsyncDisposable
                             return _snapshotBuilder.ToSnapshot(containerExec, s);
                         }
                         return s;
-                    })
-                    {
-                        IsOrchestratorObservation = true
-                    });
+                    }));
                 }
 
                 await publishTask.ConfigureAwait(false);

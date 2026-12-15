@@ -639,40 +639,6 @@ public class ApplicationOrchestratorTests(ITestOutputHelper testOutputHelper)
     }
 
     [Fact]
-    public async Task ApplicationStateTakesOverFromAspireStartingAtTheNextObservationOfTheProcess()
-    {
-        var builder = DistributedApplication.CreateBuilder();
-        var resource = builder.AddExecutable("resource", "unused", ".");
-        resource.Resource.Annotations.Add(new ResourceApplicationStateAnnotation(_ =>
-            new ResourceApplicationState(new ResourceStateSnapshot("Booting", KnownResourceStateStyles.Info))));
-        var events = new DcpExecutorEvents();
-        var notifications = ResourceNotificationServiceTestHelpers.Create();
-
-        using var app = builder.Build();
-        var model = app.Services.GetRequiredService<DistributedApplicationModel>();
-        var orchestrator = CreateOrchestrator(model, notificationService: notifications, dcpEvents: events, applicationEventing: builder.Eventing);
-        await orchestrator.RunApplicationAsync();
-
-        await events.PublishAsync(new OnResourceStartingContext(
-            CancellationToken.None, KnownResourceTypes.Executable, resource.Resource, resource.Resource.Name));
-
-        Assert.True(notifications.TryGetCurrentState(resource.Resource.Name, out var starting));
-        Assert.Equal(KnownResourceStates.Starting, starting.Snapshot.State?.Text);
-
-        // Only DCP's observation of the process hands over to the application state, even when DCP reports Starting too.
-        await events.PublishAsync(new OnResourceChangedContext(
-            CancellationToken.None, KnownResourceTypes.Executable, resource.Resource, resource.Resource.Name,
-            new ResourceStatus(KnownResourceStates.Starting, null, null), PreviousState: null,
-            snapshot => snapshot with { State = KnownResourceStates.Starting })
-        {
-            IsOrchestratorObservation = true
-        });
-
-        Assert.True(notifications.TryGetCurrentState(resource.Resource.Name, out var running));
-        Assert.Equal("Booting", running.Snapshot.State?.Text);
-    }
-
-    [Fact]
     public async Task InitialStatesPublishedCompletesAfterEveryResourcePublishesInitialState()
     {
         var builder = DistributedApplication.CreateBuilder();
@@ -1909,6 +1875,64 @@ public class ApplicationOrchestratorTests(ITestOutputHelper testOutputHelper)
     }
 
     [Fact]
+    public async Task InstanceStoppedWhileItsFailureIsReportedIsNotShownAsFailedToStart()
+    {
+        // A Stop can cancel a failed start until the start ends. An instance that it stopped meanwhile stays as the Stop
+        // left it, and so do the children that follow it, whether the failure covers replicas that start together, and so
+        // names none of them, or names the instance.
+        var builder = DistributedApplication.CreateBuilder();
+        var waiter = builder.AddResource(new CustomResourceWithWaitSupport("waiter"));
+        waiter.Resource.Annotations.Add(new DcpInstancesAnnotation([
+            new DcpInstance("waiter-abc123", "abc123", 0),
+            new DcpInstance("waiter-def456", "def456", 1)
+        ]));
+        var child = builder.AddResource(new CustomChildResource("child", waiter.Resource));
+
+        using var app = builder.Build();
+        var distributedAppModel = app.Services.GetRequiredService<DistributedApplicationModel>();
+
+        var events = new DcpExecutorEvents();
+        var resourceNotificationService = ResourceNotificationServiceTestHelpers.Create();
+
+        var appOrchestrator = CreateOrchestrator(distributedAppModel, notificationService: resourceNotificationService, dcpEvents: events, applicationEventing: builder.Eventing);
+        await appOrchestrator.RunApplicationAsync();
+        await events.PublishAsync(new OnResourcesPreparedContext(CancellationToken.None));
+        foreach (var (resource, resourceId) in new (IResource, string)[] { (waiter.Resource, "waiter-abc123"), (waiter.Resource, "waiter-def456"), (child.Resource, "child") })
+        {
+            await resourceNotificationService.PublishUpdateAsync(resource, resourceId, s => s with { State = KnownResourceStates.NotStarted }).DefaultTimeout();
+        }
+
+        await events.PublishAsync(new OnResourceFailedToStartContext(
+            CancellationToken.None, KnownResourceTypes.Executable, waiter.Resource, DcpResourceName: null)
+        {
+            IsInstanceStartCanceled = static id => id == "waiter-abc123"
+        }).DefaultTimeout();
+
+        Assert.Equal(KnownResourceStates.NotStarted, GetState("waiter-abc123"));
+        Assert.Equal(KnownResourceStates.FailedToStart, GetState("waiter-def456"));
+
+        var canceled = true;
+        var instanceFailure = new OnResourceFailedToStartContext(
+            CancellationToken.None, KnownResourceTypes.Container, waiter.Resource, "waiter-abc123")
+        {
+            IsInstanceStartCanceled = _ => canceled
+        };
+        await events.PublishAsync(instanceFailure).DefaultTimeout();
+
+        Assert.Equal(KnownResourceStates.NotStarted, GetState("waiter-abc123"));
+        Assert.Equal(KnownResourceStates.NotStarted, GetState("child"));
+
+        canceled = false;
+        await events.PublishAsync(instanceFailure).DefaultTimeout();
+
+        Assert.Equal(KnownResourceStates.FailedToStart, GetState("waiter-abc123"));
+        Assert.Equal(KnownResourceStates.FailedToStart, GetState("child"));
+
+        string? GetState(string resourceId) =>
+            resourceNotificationService.TryGetCurrentState(resourceId, out var resourceEvent) ? resourceEvent.Snapshot.State?.Text : null;
+    }
+
+    [Fact]
     public async Task StopReportsWhetherItCanceledAStartFoundNothingToStopOrStoppedTheResource()
     {
         var builder = DistributedApplication.CreateBuilder();
@@ -2052,14 +2076,15 @@ public class ApplicationOrchestratorTests(ITestOutputHelper testOutputHelper)
             .AddSingleton(model)
             .BuildServiceProvider();
         var rebuild = project.Annotations.OfType<ResourceCommandAnnotation>().Single(a => a.Name == KnownResourceCommands.RebuildCommand);
-        var result = await rebuild.ExecuteCommand(new ExecuteCommandContext
+        var commandContext = new ExecuteCommandContext
         {
             ResourceName = "project-abc",
             Services = services,
             CancellationToken = TestContext.Current.CancellationToken,
             Arguments = new InteractionInputCollection([]),
             Logger = NullLogger.Instance
-        }).DefaultTimeout();
+        };
+        var result = await rebuild.ExecuteCommand(commandContext).DefaultTimeout();
 
         Assert.False(result.Success);
         Assert.Equal(
@@ -2072,6 +2097,15 @@ public class ApplicationOrchestratorTests(ITestOutputHelper testOutputHelper)
 
         passwordValue.SetResult("password-value");
         await passwordRead.DefaultTimeout();
+
+        // Once the parameter has its value, a Rebuild builds the project instead of reporting the earlier result again.
+        // The test executor doesn't run the rebuilder, so the build's outcome is reported up front.
+        await notifications.PublishUpdateAsync(rebuilder, "project-rebuilder", s => s with { State = KnownResourceStates.Exited, ExitCode = 0 }).DefaultTimeout();
+        var rebuilt = await rebuild.ExecuteCommand(commandContext).DefaultTimeout();
+
+        Assert.True(rebuilt.Success, rebuilt.Message);
+        Assert.Equal(["project-abc"], executor.StoppedResources);
+        Assert.Equal(["project-rebuilder", "project-abc"], executor.StartedResources);
     }
 
     [Fact]
@@ -2863,61 +2897,6 @@ public class ApplicationOrchestratorTests(ITestOutputHelper testOutputHelper)
         {
             Assert.True(resourceNotificationService.TryGetCurrentState(resourceName, out var resourceEvent));
             return (resourceEvent.Snapshot.State?.Text, resourceEvent.Snapshot.ExitCode);
-        }
-    }
-
-    [Fact]
-    public async Task ContainerChildResourcesFollowThePublishedApplicationStateOfTheParent()
-    {
-        var builder = DistributedApplication.CreateBuilder();
-        builder.WithTestAndResourceLogging(testOutputHelper);
-
-        var parentContainer = builder.AddContainer("parent-container", "parent-image");
-        var applicationState = new ResourceStateSnapshot(KnownResourceStates.Starting, KnownResourceStateStyles.Info);
-        parentContainer.Resource.Annotations.Add(new ResourceApplicationStateAnnotation(_ => new ResourceApplicationState(applicationState)));
-        var customChild = builder.AddResource(new CustomChildResource("custom-child", parentContainer.Resource));
-        var grandChild = builder.AddResource(new CustomChildResource("grand-child", customChild.Resource));
-
-        using var app = builder.Build();
-        var distributedAppModel = app.Services.GetRequiredService<DistributedApplicationModel>();
-
-        var events = new DcpExecutorEvents();
-        var resourceNotificationService = ResourceNotificationServiceTestHelpers.Create();
-
-        var appOrchestrator = CreateOrchestrator(distributedAppModel, notificationService: resourceNotificationService, dcpEvents: events);
-        await appOrchestrator.RunApplicationAsync();
-
-        await events.PublishAsync(new OnResourcesPreparedContext(CancellationToken.None));
-
-        // DCP reports the container running while its application is still starting.
-        await events.PublishAsync(new OnResourceChangedContext(
-            CancellationToken.None,
-            KnownResourceTypes.Container,
-            parentContainer.Resource,
-            "parent-container-dcp",
-            new ResourceStatus(KnownResourceStates.Running, null, null),
-            PreviousState: null,
-            snapshot => snapshot with { State = KnownResourceStates.Running })
-        {
-            IsOrchestratorObservation = true
-        });
-
-        Assert.Equal(KnownResourceStates.Starting, GetState("parent-container-dcp"));
-        Assert.Equal(KnownResourceStates.Starting, GetState(customChild.Resource.Name));
-        Assert.Equal(KnownResourceStates.Starting, GetState(grandChild.Resource.Name));
-
-        // The application reports Running without a new observation from DCP.
-        applicationState = new ResourceStateSnapshot(KnownResourceStates.Running, KnownResourceStateStyles.Success);
-        await resourceNotificationService.PublishUpdateAsync(parentContainer.Resource, "parent-container-dcp", s => s with { HealthReports = [] });
-
-        Assert.Equal(KnownResourceStates.Running, GetState("parent-container-dcp"));
-        Assert.Equal(KnownResourceStates.Running, GetState(customChild.Resource.Name));
-        Assert.Equal(KnownResourceStates.Running, GetState(grandChild.Resource.Name));
-
-        string? GetState(string resourceName)
-        {
-            Assert.True(resourceNotificationService.TryGetCurrentState(resourceName, out var resourceEvent));
-            return resourceEvent.Snapshot.State?.Text;
         }
     }
 

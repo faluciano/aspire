@@ -604,6 +604,11 @@ public class DistributedApplication : IHost, IAsyncDisposable
         ProfilingTelemetry.RecordAppHostStartupEvent(ProfilingTelemetry.Events.AppHostRunAsyncEntered, configuration);
         ProfilingTelemetry.RecordAppHostProcessStartup(configuration);
         var lifetime = _host.Services.GetRequiredService<IHostApplicationLifetime>();
+        // The startup hooks observe a shutdown as well as the caller's token: the application's owner can shut it down
+        // while they run, for example by disposing it, and the shutdown waits for this run to return. Startup code can
+        // keep the token, for example to cancel work that it starts in the background when the application stops, so
+        // the token lives as long as the run.
+        using var runCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetime.ApplicationStopping);
 
         try
         {
@@ -619,7 +624,18 @@ public class DistributedApplication : IHost, IAsyncDisposable
                     // targetted.
                     if (!IsInspectMode(configuration))
                     {
-                        await ExecuteBeforeStartHooksAsync(cancellationToken).ConfigureAwait(false);
+                        try
+                        {
+                            await ExecuteBeforeStartHooksAsync(runCancellation.Token).ConfigureAwait(false);
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException && lifetime.ApplicationStopping.IsCancellationRequested)
+                        {
+                            // Code that the hooks run can report the shutdown's cancellation as a failure of its own: a
+                            // canceled pipeline step fails with an exception that wraps the cancellation, for example. The
+                            // application is stopping, so the run ends as it does when a hook throws the cancellation.
+                            _host.Services.GetRequiredService<ILogger<DistributedApplication>>().LogDebug(ex, "A startup hook failed while the application was stopping.");
+                            throw new OperationCanceledException("The application stopped while its startup hooks ran.", ex, lifetime.ApplicationStopping);
+                        }
                     }
 
                     // Call StartAsync directly so the startup span closes when startup completes,

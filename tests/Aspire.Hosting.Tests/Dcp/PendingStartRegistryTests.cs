@@ -67,20 +67,19 @@ public class PendingStartRegistryTests
     [Fact]
     public void StopOfAnExplicitStartObjectThatAStartDeletedMeanwhileCancelsTheStart()
     {
-        // The Stop found the object before it took the registry's lock, and the start that replaces the stopped object
-        // deleted it in between. Nothing runs, so the start was canceled, and it reports that the instance didn't start.
+        // The Stop asks to stop the object, and the start that replaces the stopped object deleted it before the Stop took
+        // the registry's lock. Nothing runs, so the start was canceled, and it reports that the instance didn't start.
         var registry = new PendingStartRegistry();
         registry.ObjectCreated("app");
         registry.ObjectStopped("app");
         using var start = registry.Begin(["app"], CancellationToken.None);
         start.HoldsInstanceLock("app");
-        var stopsObject = registry.HasObject("app");
         using (var deletion = BeginDeletion(start, "app"))
         {
             deletion.Complete();
         }
 
-        Assert.Equal(PendingStartCancellation.Canceled, registry.Cancel("app", stopsObject, out var groups, out _, out var replacement));
+        Assert.Equal(PendingStartCancellation.Canceled, registry.Cancel("app", stopsObject: true, out var groups, out _, out var replacement));
 
         Assert.Null(replacement);
         Assert.Same(start, Assert.Single(groups));
@@ -160,6 +159,22 @@ public class PendingStartRegistryTests
 
         Assert.Same(queued, Assert.Single(groups));
         Assert.True(registry.ObjectCreated("app"));
+    }
+
+    [Fact]
+    public void StopOfAStartQueuedBehindAnExplicitStartObjectThatTheStartupCreatedMeanwhileStopsTheObject()
+    {
+        // The Stop asks to stop the object, and the startup created it before the Stop took the registry's lock.
+        var registry = new PendingStartRegistry();
+        registry.BeginObjectCreation("app");
+        using var queued = registry.Begin(["app"], CancellationToken.None);
+        Assert.False(registry.ObjectCreated("app"));
+
+        Assert.Equal(PendingStartCancellation.Committed, registry.Cancel("app", stopsObject: true, out var groups, out _, out _));
+
+        Assert.Same(queued, Assert.Single(groups));
+        Assert.False(queued.TryEndCanceled("app"));
+        Assert.False(registry.IsCanceled("app"));
     }
 
     [Fact]

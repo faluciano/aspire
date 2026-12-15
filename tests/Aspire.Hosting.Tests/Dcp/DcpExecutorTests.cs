@@ -5923,6 +5923,46 @@ public class DcpExecutorTests(ITestOutputHelper outputHelper)
     }
 
     [Fact]
+    public async Task ReplicaStoppedWhileTheStartupReportsItsFailureStaysAsTheStopLeftIt()
+    {
+        // A Stop can cancel a replica's start until the startup's start ends, also while the startup reports that the
+        // replicas failed to start. That replica then stays as the Stop left it; only its sibling failed.
+        var builder = DistributedApplication.CreateBuilder();
+        AddExecutableWithPrecomputedReplicas(builder);
+
+        var kubernetesService = new TestKubernetesService();
+        using var app = builder.Build();
+        var events = new DcpExecutorEvents();
+        events.Subscribe<OnResourceStartingContext>(_ => throw new InvalidOperationException("A dependency failed."));
+        DcpExecutor? stoppingExecutor = null;
+        Task<PendingStartCancellation>? stop = null;
+        var failures = new ConcurrentQueue<string?>();
+        var canceledWhenReported = new ConcurrentDictionary<string, bool>();
+        events.Subscribe<OnResourceFailedToStartContext>(context =>
+        {
+            failures.Enqueue(context.DcpResourceName);
+            // Not awaited: a Stop can wait for the canceled start to end, and the start is reporting its failure.
+            stop = stoppingExecutor!.CancelPendingStartAsync(stoppingExecutor.GetResource("program-first"), CancellationToken.None);
+            foreach (var replica in new[] { "program-first", "program-second" })
+            {
+                canceledWhenReported[replica] = context.IsInstanceStartCanceled?.Invoke(replica) == true;
+            }
+            return Task.CompletedTask;
+        });
+        await using var appExecutor = CreateAppExecutor(app.Services.GetRequiredService<DistributedApplicationModel>(), kubernetesService: kubernetesService, events: events);
+        stoppingExecutor = appExecutor;
+
+        await appExecutor.RunApplicationAsync().DefaultTimeout();
+
+        Assert.Null(Assert.Single(failures));
+        Assert.NotNull(stop);
+        Assert.Equal(PendingStartCancellation.Canceled, await stop.DefaultTimeout());
+        Assert.True(canceledWhenReported["program-first"]);
+        Assert.False(canceledWhenReported["program-second"]);
+        Assert.Empty(GetCreatedExecutablesForResource(kubernetesService, "program"));
+    }
+
+    [Fact]
     public async Task StartCanceledByAStopEndsNotStartedWhenTheCodeItWaitsForFailsInResponse()
     {
         // For example, a handler that reports the cancellation with an exception of its own. Nothing was launched, so the
@@ -5972,6 +6012,44 @@ public class DcpExecutorTests(ITestOutputHelper outputHelper)
         Assert.True(appExecutor.IsStartCanceled(reference.DcpResourceName));
     }
 
+    [Fact]
+    public async Task StartStoppedWhileItReportsItsFailureStaysAsTheStopLeftIt()
+    {
+        // A Stop can cancel a failed start until the start ends, also while the start reports its failure. The instance
+        // then stays as the Stop left it.
+        var builder = DistributedApplication.CreateBuilder();
+        builder.AddExecutable("app", "app.exe", ".");
+
+        var kubernetesService = new TestKubernetesService();
+        using var app = builder.Build();
+        var events = new DcpExecutorEvents();
+        var failStarts = false;
+        events.Subscribe<OnResourceStartingContext>(_ => failStarts ? throw new InvalidOperationException("A dependency failed.") : Task.CompletedTask);
+        DcpExecutor? stoppingExecutor = null;
+        Task<PendingStartCancellation>? stop = null;
+        bool? canceledWhenReported = null;
+        events.Subscribe<OnResourceFailedToStartContext>(context =>
+        {
+            // Not awaited: the Stop waits for the canceled start to end, and the start is reporting its failure.
+            var dcpResourceName = context.DcpResourceName!;
+            stop = stoppingExecutor!.CancelPendingStartAsync(stoppingExecutor.GetResource(dcpResourceName), CancellationToken.None);
+            canceledWhenReported = context.IsInstanceStartCanceled?.Invoke(dcpResourceName);
+            return Task.CompletedTask;
+        });
+        await using var appExecutor = CreateAppExecutor(app.Services.GetRequiredService<DistributedApplicationModel>(), kubernetesService: kubernetesService, events: events);
+        stoppingExecutor = appExecutor;
+        await appExecutor.RunApplicationAsync().DefaultTimeout();
+        var reference = appExecutor.GetResource(Assert.Single(GetCreatedExecutablesForResource(kubernetesService, "app")).Metadata.Name);
+
+        failStarts = true;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => appExecutor.StartResourceAsync(reference, TestContext.Current.CancellationToken)).DefaultTimeout();
+
+        Assert.NotNull(stop);
+        Assert.Equal(PendingStartCancellation.Canceled, await stop.DefaultTimeout());
+        Assert.True(canceledWhenReported);
+        Assert.True(appExecutor.IsStartCanceled(reference.DcpResourceName));
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -6004,9 +6082,10 @@ public class DcpExecutorTests(ITestOutputHelper outputHelper)
         var reportedRunning = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var observed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var states = new ConcurrentQueue<string?>();
+        DcpResourceWatcher? watcher = null;
         events.Subscribe<OnResourceChangedContext>(context =>
         {
-            if (context.IsOrchestratorObservation)
+            if (watcher?.HasObservedResource(context.DcpResourceName) == true)
             {
                 observed.TrySetResult();
             }
@@ -6027,6 +6106,7 @@ public class DcpExecutorTests(ITestOutputHelper outputHelper)
             return Task.CompletedTask;
         });
         await using var appExecutor = CreateAppExecutor(app.Services.GetRequiredService<DistributedApplicationModel>(), configuration: configuration, kubernetesService: kubernetesService, events: events);
+        watcher = appExecutor.ResourceWatcher;
         await appExecutor.RunApplicationAsync().DefaultTimeout();
         var dcpExe = Assert.Single(GetCreatedExecutablesForResource(kubernetesService, "app"));
         Assert.False(dcpExe.Spec.Start);
@@ -6091,9 +6171,10 @@ public class DcpExecutorTests(ITestOutputHelper outputHelper)
         var reportedRunning = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var observed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var states = new ConcurrentQueue<string?>();
+        DcpResourceWatcher? watcher = null;
         events.Subscribe<OnResourceChangedContext>(context =>
         {
-            if (context.IsOrchestratorObservation)
+            if (watcher?.HasObservedResource(context.DcpResourceName) == true)
             {
                 observed.TrySetResult();
             }
@@ -6108,6 +6189,7 @@ public class DcpExecutorTests(ITestOutputHelper outputHelper)
             return Task.CompletedTask;
         });
         await using var appExecutor = CreateAppExecutor(app.Services.GetRequiredService<DistributedApplicationModel>(), configuration: configuration, kubernetesService: kubernetesService, events: events);
+        watcher = appExecutor.ResourceWatcher;
         await appExecutor.RunApplicationAsync().DefaultTimeout();
         var dcpExe = Assert.Single(GetCreatedExecutablesForResource(kubernetesService, "app"));
         await observed.Task.DefaultTimeout();
@@ -6169,6 +6251,96 @@ public class DcpExecutorTests(ITestOutputHelper outputHelper)
         Assert.NotEqual(true, executables[1].Spec.Stop);
     }
 
+    [Fact]
+    public async Task StartAfterAStopCanceledTheReplacementOfAPersistentExplicitStartObjectCreatesTheObject()
+    {
+        // A Stop set Spec.Stop on the object that the AppHost created for an explicit-start persistent resource, so the
+        // next Start replaces the object. A Stop that cancels that Start doesn't interrupt the deletion of the object.
+        // The object is gone once the deletion completes, so a later Start must create a new one, not start the deleted one.
+        var builder = DistributedApplication.CreateBuilder();
+        builder.AddExecutable("app", "app.exe", ".").WithPersistentLifetime().WithExplicitStart();
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["AppHost:Sha256"] = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+        }).Build();
+
+        var kubernetesService = new TestKubernetesService(ignoreDeletes: true);
+        using var app = builder.Build();
+        await using var appExecutor = CreateAppExecutor(app.Services.GetRequiredService<DistributedApplicationModel>(), configuration: configuration, kubernetesService: kubernetesService);
+        await appExecutor.RunApplicationAsync().DefaultTimeout();
+        var dcpExe = Assert.Single(GetCreatedExecutablesForResource(kubernetesService, "app"));
+        var reference = appExecutor.GetResource(dcpExe.Metadata.Name);
+        Assert.Equal(DcpStopOutcome.StoppedBeforeLaunch,
+            await appExecutor.StopResourceAsync(reference, TestContext.Current.CancellationToken).DefaultTimeout());
+
+        var deleting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishDeletion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        appExecutor.DeleteResourceRetryPipeline = new ResiliencePipelineBuilder<bool>()
+            .AddRetry(new RetryStrategyOptions<bool>
+            {
+                MaxRetryAttempts = 1,
+                ShouldHandle = args => ValueTask.FromResult(!args.Outcome.Result),
+                DelayGenerator = async _ =>
+                {
+                    deleting.TrySetResult();
+                    await finishDeletion.Task;
+                    return TimeSpan.Zero;
+                }
+            })
+            .Build();
+
+        var replacing = appExecutor.StartResourceAsync(reference, TestContext.Current.CancellationToken);
+        await deleting.Task.DefaultTimeout();
+        var canceling = appExecutor.CancelPendingStartAsync(reference, TestContext.Current.CancellationToken);
+        // DCP deletes the object, so the deletion completes.
+        kubernetesService.DeletedResources.Enqueue(dcpExe.Metadata.Name);
+        finishDeletion.SetResult();
+
+        Assert.Equal(PendingStartCancellation.Canceled, await canceling.DefaultTimeout());
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => replacing).DefaultTimeout();
+
+        await appExecutor.StartResourceAsync(reference, TestContext.Current.CancellationToken).DefaultTimeout();
+
+        var executables = GetCreatedExecutablesForResource(kubernetesService, "app");
+        Assert.Equal(2, executables.Count);
+        Assert.True(executables[1].Spec.Start);
+        Assert.NotEqual(true, executables[1].Spec.Stop);
+    }
+
+    [Fact]
+    public async Task StartOfAPersistentExplicitStartResourceWhoseObjectTheStartupFailedToCreateCreatesTheObject()
+    {
+        // The AppHost creates the object of an explicit-start persistent resource at startup without starting it. When
+        // that creation fails, there's no object for a Start to start, so the Start creates one.
+        var builder = DistributedApplication.CreateBuilder();
+        builder.AddExecutable("app", "app.exe", ".").WithPersistentLifetime().WithExplicitStart();
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["AppHost:Sha256"] = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+        }).Build();
+
+        string? dcpResourceName = null;
+        var kubernetesService = new TestKubernetesService(beforeCreate: resource =>
+        {
+            if (resource is Executable && dcpResourceName is null)
+            {
+                dcpResourceName = resource.Metadata.Name;
+                throw new InvalidOperationException("The creation failed.");
+            }
+        });
+        using var app = builder.Build();
+        await using var appExecutor = CreateAppExecutor(app.Services.GetRequiredService<DistributedApplicationModel>(), configuration: configuration, kubernetesService: kubernetesService);
+        await appExecutor.RunApplicationAsync().DefaultTimeout();
+        Assert.Empty(GetCreatedExecutablesForResource(kubernetesService, "app"));
+        Assert.NotNull(dcpResourceName);
+        var reference = appExecutor.GetResource(dcpResourceName);
+
+        await appExecutor.StartResourceAsync(reference, TestContext.Current.CancellationToken).DefaultTimeout();
+
+        var dcpExe = Assert.Single(GetCreatedExecutablesForResource(kubernetesService, "app"));
+        Assert.True(dcpExe.Spec.Start);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -6189,15 +6361,17 @@ public class DcpExecutorTests(ITestOutputHelper outputHelper)
         using var app = builder.Build();
         var events = new DcpExecutorEvents();
         var observedStates = new ConcurrentQueue<string?>();
+        DcpResourceWatcher? watcher = null;
         events.Subscribe<OnResourceChangedContext>(context =>
         {
-            if (context.IsOrchestratorObservation)
+            if (watcher?.HasObservedResource(context.DcpResourceName) == true)
             {
                 observedStates.Enqueue(context.Status.State);
             }
             return Task.CompletedTask;
         });
         await using var appExecutor = CreateAppExecutor(app.Services.GetRequiredService<DistributedApplicationModel>(), configuration: configuration, kubernetesService: kubernetesService, events: events, resourceLoggerService: resourceLoggerService);
+        watcher = appExecutor.ResourceWatcher;
         await appExecutor.RunApplicationAsync().DefaultTimeout();
         var dcpExe = Assert.Single(GetCreatedExecutablesForResource(kubernetesService, "app"));
         var reference = appExecutor.GetResource(dcpExe.Metadata.Name);
@@ -6300,6 +6474,12 @@ public class DcpExecutorTests(ITestOutputHelper outputHelper)
             }
             return Task.CompletedTask;
         });
+        var failureCanceled = new ConcurrentQueue<bool?>();
+        events.Subscribe<OnResourceFailedToStartContext>(context =>
+        {
+            failureCanceled.Enqueue(context.IsInstanceStartCanceled?.Invoke(context.DcpResourceName!));
+            return Task.CompletedTask;
+        });
         await using var appExecutor = CreateAppExecutor(app.Services.GetRequiredService<DistributedApplicationModel>(), kubernetesService: kubernetesService, events: events);
         await appExecutor.RunApplicationAsync().DefaultTimeout();
         var dcpExe = Assert.Single(GetCreatedExecutablesForResource(kubernetesService, "app"));
@@ -6328,6 +6508,8 @@ public class DcpExecutorTests(ITestOutputHelper outputHelper)
         Assert.Equal(PendingStartCancellation.Committed, await canceling.DefaultTimeout());
         await Assert.ThrowsAsync<DistributedApplicationException>(() => starting).DefaultTimeout();
         Assert.Empty(notStarted);
+        // The failed deletion is a failure of the start, and the Stop left the instance's state to it.
+        Assert.False(Assert.Single(failureCanceled));
         Assert.Equal(DcpStopOutcome.Stopped, await appExecutor.StopResourceAsync(reference, TestContext.Current.CancellationToken).DefaultTimeout());
         Assert.True(dcpExe.Spec.Stop);
     }
@@ -6644,12 +6826,58 @@ public class DcpExecutorTests(ITestOutputHelper outputHelper)
         Assert.True(created.Spec.Stop);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StopBeforeTheStartupCreatesThePersistentResourceStopsItOnceCreated(bool afterEndpointAllocation)
+    {
+        // The resource, and its commands, are visible once the startup prepared it, and the startup creates its object
+        // without starting it only once endpoints are allocated. A Stop until then has nothing to stop yet, so the startup
+        // stops the object once it exists, because DCP may find a container that an earlier run of the AppHost left
+        // running for it.
+        var builder = DistributedApplication.CreateBuilder();
+        var cache = builder.AddContainer("cache", "redis").WithPersistentLifetime().WithExplicitStart();
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["AppHost:Sha256"] = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+        }).Build();
+        var kubernetesService = new TestKubernetesService();
+        using var app = builder.Build();
+        var events = new DcpExecutorEvents();
+        DcpExecutor? appExecutor = null;
+        Task<PendingStartCancellation>? stop = null;
+        Task StopAsync()
+        {
+            var reference = appExecutor!.GetResource(DcpExecutor.GetDcpInstance(cache.Resource, instanceIndex: 0).Name);
+            return stop = appExecutor.CancelPendingStartAsync(reference, TestContext.Current.CancellationToken);
+        }
+        if (afterEndpointAllocation)
+        {
+            events.Subscribe<OnEndpointsAllocatedContext>(_ => StopAsync());
+        }
+        else
+        {
+            events.Subscribe<OnResourcesPreparedContext>(_ => StopAsync());
+        }
+        await using var executor = CreateAppExecutor(app.Services.GetRequiredService<DistributedApplicationModel>(), configuration: configuration, kubernetesService: kubernetesService, events: events);
+        appExecutor = executor;
+
+        await executor.RunApplicationAsync().DefaultTimeout();
+
+        Assert.NotNull(stop);
+        Assert.Equal(PendingStartCancellation.StopDeferred, await stop.DefaultTimeout());
+        var created = Assert.Single(GetCreatedContainersForResource(kubernetesService, cache.Resource.Name));
+        Assert.False(created.Spec.Start);
+        Assert.True(created.Spec.Stop);
+    }
+
     [Fact]
     public async Task StopWhileThePersistentResourceIsCreatedStopsItOnceCreated()
     {
         // The AppHost creates an explicit-start persistent resource without starting it, and that creation can wait for
-        // parameter values. A Stop then doesn't wait for them: the startup stops the object once it exists, because DCP
-        // may find a container that an earlier run of the AppHost left running for it.
+        // parameter values. A Stop then doesn't wait for them: the startup stops the object as soon as it exists, because
+        // DCP may find a container that an earlier run of the AppHost left running for it. That comes before the
+        // connection-string handlers, which can wait as well.
         using var builder = TestDistributedApplicationBuilder.Create(outputHelper);
         var password = builder.AddParameter("password", secret: true);
         password.Resource.EnsureValueTask();
@@ -6667,6 +6895,13 @@ public class DcpExecutorTests(ITestOutputHelper outputHelper)
         });
         using var app = builder.Build();
         var events = new DcpExecutorEvents();
+        var connectionStringHandlerStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseConnectionStringHandler = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        events.Subscribe<OnConnectionStringAvailableContext>(async _ =>
+        {
+            connectionStringHandlerStarted.TrySetResult();
+            await releaseConnectionStringHandler.Task;
+        });
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["AppHost:Sha256"] = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
@@ -6688,10 +6923,15 @@ public class DcpExecutorTests(ITestOutputHelper outputHelper)
                 await executor.CancelPendingStartAsync(reference, TestContext.Current.CancellationToken).DefaultTimeout());
             Assert.False(executor.HasDcpObject(reference));
             Assert.False(initialization.IsCompleted);
+
+            await password.Resource.SetValueAsync("password-value");
+            await connectionStringHandlerStarted.Task.DefaultTimeout();
+            Assert.True(Assert.Single(GetCreatedContainersForResource(kubernetesService, postgres.Resource.Name)).Spec.Stop);
         }
         finally
         {
-            await password.Resource.SetValueAsync("password-value");
+            password.Resource.TrySetValue("password-value");
+            releaseConnectionStringHandler.TrySetResult();
             await initialization.DefaultTimeout();
         }
 
@@ -6837,6 +7077,75 @@ public class DcpExecutorTests(ITestOutputHelper outputHelper)
         }
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => starting).DefaultTimeout();
+        Assert.True(appExecutor.IsStartCanceled(reference.DcpResourceName));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CancelingAStartWhoseStopLogLineBlocksOrThrowsStillCancelsTheStart(bool throws)
+    {
+        // Some subscribers of a resource's log run on the writing thread, for example to forward the lines to the host's
+        // loggers. One that blocks or throws on the Stop's line mustn't keep the start from being canceled.
+        var builder = DistributedApplication.CreateBuilder();
+        builder.AddExecutable("app", "app.exe", ".");
+
+        var kubernetesService = new TestKubernetesService();
+        var resourceLoggerService = new ResourceLoggerService();
+        using var app = builder.Build();
+        var events = new DcpExecutorEvents();
+        var holdStarts = false;
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var startCanceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        events.Subscribe<OnResourceStartingContext>(async context =>
+        {
+            if (holdStarts)
+            {
+                context.CancellationToken.Register(() => startCanceled.TrySetResult());
+                waiting.TrySetResult();
+                await Task.Delay(Timeout.Infinite, context.CancellationToken);
+            }
+        });
+        await using var appExecutor = CreateAppExecutor(app.Services.GetRequiredService<DistributedApplicationModel>(), kubernetesService: kubernetesService, resourceLoggerService: resourceLoggerService, events: events);
+        await appExecutor.RunApplicationAsync().DefaultTimeout();
+        var reference = appExecutor.GetResource(Assert.Single(GetCreatedExecutablesForResource(kubernetesService, "app")).Metadata.Name);
+        using var release = new ManualResetEventSlim();
+        using var subscription = resourceLoggerService.Subscribe(reference.DcpResourceName, lines =>
+        {
+            if (lines.Any(line => line.Content.Contains("its start was canceled", StringComparison.Ordinal)))
+            {
+                if (throws)
+                {
+                    throw new InvalidOperationException("The log subscriber failed.");
+                }
+                release.Wait();
+            }
+        });
+
+        holdStarts = true;
+        var starting = appExecutor.StartResourceAsync(reference, TestContext.Current.CancellationToken);
+        await waiting.Task.DefaultTimeout();
+
+        // On the thread pool: a subscriber that blocks blocks the thread that writes the line.
+        var canceling = Task.Run(() => appExecutor.CancelPendingStartAsync(reference, TestContext.Current.CancellationToken));
+        try
+        {
+            await startCanceled.Task.DefaultTimeout();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => starting).DefaultTimeout();
+        }
+        finally
+        {
+            release.Set();
+        }
+
+        if (throws)
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => canceling).DefaultTimeout();
+        }
+        else
+        {
+            Assert.Equal(PendingStartCancellation.Canceled, await canceling.DefaultTimeout());
+        }
         Assert.True(appExecutor.IsStartCanceled(reference.DcpResourceName));
     }
 

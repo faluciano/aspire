@@ -2,7 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 #pragma warning disable ASPIREPROJECTS001 // ProjectLaunchDefaultsAnnotation is experimental.
-#pragma warning disable ASPIRELIFECYCLE001 // Lifecycle-command overrides and application-state sources are experimental.
+#pragma warning disable ASPIRELIFECYCLE001 // Lifecycle-command overrides are experimental.
 
 using System.Globalization;
 using System.Runtime.CompilerServices;
@@ -31,7 +31,6 @@ internal static class CommandsConfigurationExtensions
         }
 
         var overrides = resource.Annotations.OfType<ResourceLifecycleCommandOverrideAnnotation>().ToArray();
-        ValidateApplicationStateSourceOverrides(resource, overrides);
         s_appliedOverrides.AddOrUpdate(resource, new AppliedLifecycleCommandOverrides(overrides));
 
         AddLifecycleCommand(resource, overrides, new ResourceCommandAnnotation(
@@ -203,7 +202,20 @@ internal static class CommandsConfigurationExtensions
             {
                 lock (rebuildLock)
                 {
-                    activeRebuildTask ??= ExecuteRebuildAndResetAsync(context);
+                    if (activeRebuildTask is null)
+                    {
+                        var rebuildTask = ExecuteRebuildAndResetAsync(context);
+                        // A rebuild that completed synchronously, for example by reporting the parameter values that the
+                        // resource waits for, already ran its reset on this thread (the lock is re-entrant). Sharing it
+                        // would return its result to every later Rebuild.
+                        if (rebuildTask.IsCompleted)
+                        {
+                            return rebuildTask;
+                        }
+
+                        activeRebuildTask = rebuildTask;
+                    }
+
                     return activeRebuildTask;
                 }
             },
@@ -266,32 +278,6 @@ internal static class CommandsConfigurationExtensions
         }
 
         resource.Annotations.Add(command);
-    }
-
-    private static void ValidateApplicationStateSourceOverrides(IResource resource, ResourceLifecycleCommandOverrideAnnotation[] overrides)
-    {
-        if (!resource.HasAnnotationOfType<ResourceApplicationStateAnnotation>())
-        {
-            return;
-        }
-
-        // The built-in commands decide from the published state, which an application-state source replaces with the
-        // application's state. For example, an application that reports Finished while its process still runs would
-        // hide Stop and enable a Start that deletes and recreates the process. The owner of the source must therefore
-        // replace every lifecycle command that the resource gets.
-        string[] requiredCommands = resource.HasAnnotationOfType<ProjectLaunchDefaultsAnnotation>()
-            ? [KnownResourceCommands.StartCommand, KnownResourceCommands.StopCommand, KnownResourceCommands.RestartCommand, KnownResourceCommands.RebuildCommand]
-            : [KnownResourceCommands.StartCommand, KnownResourceCommands.StopCommand, KnownResourceCommands.RestartCommand];
-        var missingCommands = requiredCommands
-            .Where(commandName => !overrides.Any(o => string.Equals(o.CommandName, commandName, StringComparison.Ordinal)))
-            .ToArray();
-        if (missingCommands.Length > 0)
-        {
-            throw new DistributedApplicationException(
-                $"Resource '{resource.Name}' reports its state with a {nameof(ResourceApplicationStateAnnotation)}, so it " +
-                $"must replace the built-in lifecycle commands, but it has no {nameof(ResourceLifecycleCommandOverrideAnnotation)} " +
-                $"for these commands: {string.Join(", ", missingCommands)}.");
-        }
     }
 
     /// <summary>

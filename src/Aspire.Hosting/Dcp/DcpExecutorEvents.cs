@@ -23,18 +23,20 @@ internal record OnResourcesPreparedContext(CancellationToken CancellationToken);
 internal record OnResourceChangedContext(CancellationToken CancellationToken, string ResourceType, IResource Resource, string DcpResourceName, ResourceStatus Status, string? PreviousState, Func<CustomResourceSnapshot, CustomResourceSnapshot> UpdateSnapshot)
 {
     /// <summary>
-    /// Whether the change reports what DCP observed for the instance's process or container. Changes that Aspire makes
-    /// itself, such as the Starting of a manual start or the NotStarted of a canceled start, aren't observations.
-    /// </summary>
-    public bool IsOrchestratorObservation { get; init; }
-
-    /// <summary>
     /// Whether the change still applies, checked inside each state update that it makes. For example, a canceled start's
     /// NotStarted doesn't once a newer start of the instance began. Null means that it always applies.
     /// </summary>
     public Func<bool>? IsCurrent { get; init; }
 }
-internal record OnResourceFailedToStartContext(CancellationToken CancellationToken, string ResourceType, IResource Resource, string? DcpResourceName, string? ErrorMessage = null);
+internal record OnResourceFailedToStartContext(CancellationToken CancellationToken, string ResourceType, IResource Resource, string? DcpResourceName, string? ErrorMessage = null)
+{
+    /// <summary>
+    /// Whether a Stop canceled the start of the given instance, which then stays as the Stop left it rather than failing
+    /// to start, or null when nothing can cancel the start. A Stop can cancel a failed start until the start ends, also
+    /// while the failure is reported, and reports the instance <c>NotStarted</c>.
+    /// </summary>
+    public Func<string, bool>? IsInstanceStartCanceled { get; init; }
+}
 
 internal sealed class DcpExecutorEvents
 {

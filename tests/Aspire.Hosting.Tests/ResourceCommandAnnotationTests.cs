@@ -2,7 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 #pragma warning disable ASPIREPROJECTS001 // ProjectLaunchDefaultsAnnotation is experimental.
-#pragma warning disable ASPIRELIFECYCLE001 // Lifecycle-command overrides and application-state sources are experimental.
+#pragma warning disable ASPIRELIFECYCLE001 // Lifecycle-command overrides are experimental.
 
 using Aspire.Dashboard.Model;
 using Aspire.Hosting.Resources;
@@ -123,42 +123,6 @@ public class ResourceCommandAnnotationTests
             "The lifecycle-command override for the 'stop' command of resource 'container' was added after Aspire created " +
             "the resource's lifecycle commands, so it has no effect. Add lifecycle-command overrides before the application starts.",
             warning.Message);
-    }
-
-    [Theory]
-    [InlineData(false, "restart")]
-    [InlineData(true, "restart, rebuild")]
-    public void ApplicationStateSourceRequiresLifecycleCommandOverrides(bool isProject, string missingCommands)
-    {
-        IResource resource = isProject ? new ProjectResource("app") : new ExecutableResource("app", "command", ".");
-        resource.Annotations.Add(new ResourceApplicationStateAnnotation(_ => null));
-        resource.Annotations.Add(new ResourceLifecycleCommandOverrideAnnotation(KnownResourceCommands.StartCommand, command => command));
-        resource.Annotations.Add(new ResourceLifecycleCommandOverrideAnnotation(KnownResourceCommands.StopCommand, command => command));
-
-        var exception = Assert.Throws<DistributedApplicationException>(resource.AddLifeCycleCommands);
-
-        Assert.Equal(
-            "Resource 'app' reports its state with a ResourceApplicationStateAnnotation, so it must replace the built-in " +
-            $"lifecycle commands, but it has no ResourceLifecycleCommandOverrideAnnotation for these commands: {missingCommands}.",
-            exception.Message);
-        Assert.Empty(resource.Annotations.OfType<ResourceCommandAnnotation>());
-    }
-
-    [Fact]
-    public void ApplicationStateSourceWithEveryLifecycleCommandReplacedCreatesTheCommands()
-    {
-        var resource = new ProjectResource("app");
-        resource.Annotations.Add(new ResourceApplicationStateAnnotation(_ => null));
-        foreach (var commandName in new[] { KnownResourceCommands.StartCommand, KnownResourceCommands.StopCommand, KnownResourceCommands.RestartCommand, KnownResourceCommands.RebuildCommand })
-        {
-            resource.Annotations.Add(new ResourceLifecycleCommandOverrideAnnotation(commandName, command => command));
-        }
-
-        resource.AddLifeCycleCommands();
-
-        Assert.Equal(
-            [KnownResourceCommands.StartCommand, KnownResourceCommands.StopCommand, KnownResourceCommands.RestartCommand, KnownResourceCommands.RebuildCommand],
-            resource.Annotations.OfType<ResourceCommandAnnotation>().Select(command => command.Name));
     }
 
     [Theory]

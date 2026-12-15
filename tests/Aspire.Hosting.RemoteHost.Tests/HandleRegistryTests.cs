@@ -1,11 +1,13 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
+using System.Collections.Concurrent;
 using System.Text.Json.Nodes;
 using Aspire.Hosting.ApplicationModel;
 using Aspire.TypeSystem;
 using Aspire.Hosting.RemoteHost.Ats;
 using Microsoft.AspNetCore.InternalTesting;
+using Microsoft.Extensions.Hosting;
 using Xunit;
 
 namespace Aspire.Hosting.RemoteHost.Tests;
@@ -250,6 +252,23 @@ public class HandleRegistryTests
     }
 
     [Fact]
+    public async Task DisposeAsync_StopsOtherHostsOnceBeforeDisposingThem()
+    {
+        // Disposing a host doesn't run its hosted services' shutdown, even when the host is asynchronously disposable.
+        // An object registered under several handles is stopped and disposed once.
+        var events = new ConcurrentQueue<string>();
+        var host = new RecordingHost(events);
+        var registry = new HandleRegistry();
+        registry.Register(host, "test/Host");
+        registry.Register(host, "test/HostAlias");
+
+        await registry.DisposeAsync().AsTask().DefaultTimeout();
+
+        Assert.Equal(["stop", "dispose"], events.ToArray());
+        Assert.Equal(0, registry.Count);
+    }
+
+    [Fact]
     public async Task DisposeAsync_PreservesDisposalFailuresAndCleansOtherHandles()
     {
         // The run reports a failure of the application's stop to its caller; the registry reports the failures of the
@@ -302,6 +321,27 @@ public class HandleRegistryTests
         public ValueTask DisposeAsync()
         {
             Disposed = true;
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class RecordingHost(ConcurrentQueue<string> events) : IHost, IAsyncDisposable
+    {
+        public IServiceProvider Services => throw new NotSupportedException();
+
+        public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public Task StopAsync(CancellationToken cancellationToken = default)
+        {
+            events.Enqueue("stop");
+            return Task.CompletedTask;
+        }
+
+        public void Dispose() => events.Enqueue("dispose");
+
+        public ValueTask DisposeAsync()
+        {
+            events.Enqueue("dispose");
             return ValueTask.CompletedTask;
         }
     }

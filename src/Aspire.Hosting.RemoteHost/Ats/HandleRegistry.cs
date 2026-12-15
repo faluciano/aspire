@@ -5,6 +5,7 @@ using System.Collections.Concurrent;
 using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
+using Aspire.TypeSystem;
 using Microsoft.Extensions.Hosting;
 
 namespace Aspire.Hosting.RemoteHost.Ats;
@@ -160,23 +161,25 @@ internal sealed class HandleRegistry : IAsyncDisposable
         var entries = _handles.Values.ToList();
         _handles.Clear();
         List<Exception>? exceptions = null;
+        // An object can be registered under several handles; it's shut down and disposed once.
+        var objects = entries.Select(entry => entry.Object).Distinct<object>(ReferenceEqualityComparer.Instance).ToList();
 
         // Shut down owned hosts before disposing any other handle, so that their shutdown work runs while the services
-        // and DCP that it uses are still alive. A host that is asynchronously disposable shuts itself down: for example,
-        // a DistributedApplication that the guest runs is stopped by its RunAsync, which stops the host once the
-        // application stops, and its DisposeAsync asks that run to stop the application and disposes the host after the
-        // run returns. Stopping such a host here as well would run its hosted services' shutdown twice and concurrently.
-        // Other hosts are stopped, since disposal alone doesn't run their hosted services' shutdown hooks. The host's
-        // HostOptions shutdown timeout bounds its stop.
-        var disposedHosts = new HashSet<object>(ReferenceEqualityComparer.Instance);
-        foreach (var host in entries.Select(entry => entry.Object).OfType<IHost>().Distinct<IHost>(ReferenceEqualityComparer.Instance))
+        // and DCP that it uses are still alive. A DistributedApplication shuts down when it's disposed: if the guest runs
+        // it, its DisposeAsync asks the run to stop the application, which stops the host, and disposes the host after the
+        // run returns. Stopping it here as well would run its hosted services' shutdown twice, and concurrently. One that
+        // was started without being run isn't stopped by its disposal, but guests can only run an application. Disposal
+        // alone doesn't run the hosted services' shutdown of other hosts, so they're stopped here and disposed below. The
+        // host's HostOptions shutdown timeout bounds its stop.
+        var shutDownByDisposal = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        foreach (var host in objects.OfType<IHost>())
         {
             try
             {
-                if (host is IAsyncDisposable asyncDisposable)
+                if (IsDistributedApplication(host) && host is IAsyncDisposable application)
                 {
-                    disposedHosts.Add(host);
-                    await asyncDisposable.DisposeAsync().ConfigureAwait(false);
+                    shutDownByDisposal.Add(host);
+                    await application.DisposeAsync().ConfigureAwait(false);
                 }
                 else
                 {
@@ -189,20 +192,20 @@ internal sealed class HandleRegistry : IAsyncDisposable
             }
         }
 
-        foreach (var entry in entries)
+        foreach (var obj in objects)
         {
-            if (disposedHosts.Contains(entry.Object))
+            if (shutDownByDisposal.Contains(obj))
             {
                 continue;
             }
 
             try
             {
-                if (entry.Object is IAsyncDisposable asyncDisposable)
+                if (obj is IAsyncDisposable asyncDisposable)
                 {
                     await asyncDisposable.DisposeAsync().ConfigureAwait(false);
                 }
-                else if (entry.Object is IDisposable disposable)
+                else if (obj is IDisposable disposable)
                 {
                     disposable.Dispose();
                 }
@@ -223,6 +226,21 @@ internal sealed class HandleRegistry : IAsyncDisposable
         {
             throw new AggregateException(exceptions);
         }
+    }
+
+    // Aspire.Hosting is loaded at run time from the app's packages, and isn't referenced here, so the application is
+    // recognized by its type's name. That includes a subclass, such as the testing builder's application.
+    private static bool IsDistributedApplication(object obj)
+    {
+        for (var type = obj.GetType(); type is not null; type = type.BaseType)
+        {
+            if (HostingTypeHelpers.IsDistributedApplicationType(type))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private sealed class HandleEntry

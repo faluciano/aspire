@@ -15,10 +15,6 @@ using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using ContainerState = Aspire.Hosting.Dcp.Model.ContainerState;
-using ExecutableState = Aspire.Hosting.Dcp.Model.ExecutableState;
-
-#pragma warning disable ASPIRELIFECYCLE001 // Application-state sources and lifecycle-command overrides are experimental.
 
 namespace Aspire.Hosting.ApplicationModel;
 
@@ -36,13 +32,6 @@ public class ResourceNotificationService : IDisposable
     private readonly TaskCompletionSource _initialStatesPublished = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private Action<ResourceEvent, string?>? OnResourceUpdated { get; set; }
-
-    /// <summary>
-    /// Called after an update of an instance of a resource with a <see cref="ResourceApplicationStateAnnotation"/> is
-    /// published, outside the instance's lock. Its published state can change without an orchestrator observation, so
-    /// the orchestrator uses this to keep the resources that follow the instance's lifetime up to date.
-    /// </summary>
-    internal Func<IResource, string, Task>? ApplicationStateUpdatePublished { get; set; }
     private IConfiguration? Configuration => _serviceProvider.GetService<IConfiguration>();
 
     // This is for testing
@@ -1031,59 +1020,14 @@ public class ResourceNotificationService : IDisposable
     /// </remarks>
     public Task PublishUpdateAsync(IResource resource, string resourceId, Func<CustomResourceSnapshot, CustomResourceSnapshot> stateFactory)
     {
-        return PublishUpdateCoreAsync(resource, resourceId, stateFactory, isOrchestratorObservation: false);
-    }
-
-    /// <summary>
-    /// Publishes an update that reports what the orchestrator observed for the process or container of a resource
-    /// instance. For a resource with a <see cref="ResourceApplicationStateAnnotation"/>, Aspire records the observed
-    /// state for the instance and ends its own Starting and Building states.
-    /// </summary>
-    internal Task PublishOrchestratorObservationAsync(IResource resource, string resourceId, Func<CustomResourceSnapshot, CustomResourceSnapshot> stateFactory)
-    {
-        return PublishUpdateCoreAsync(resource, resourceId, stateFactory, isOrchestratorObservation: true);
-    }
-
-    private Task PublishUpdateCoreAsync(IResource resource, string resourceId, Func<CustomResourceSnapshot, CustomResourceSnapshot> stateFactory, bool isOrchestratorObservation)
-    {
         var notificationState = GetResourceNotificationState(resourceId, resource);
-        var applicationStatePublished = false;
 
         lock (notificationState)
         {
             var previousState = GetCurrentSnapshot(resource, notificationState);
 
-            resource.TryGetLastAnnotation<ResourceApplicationStateAnnotation>(out var applicationStateSource);
-            var applicationStateTracking = applicationStateSource is null
-                ? null
-                : notificationState.ApplicationStateTracking ?? ApplicationStateTracking.Initial;
-
-            // A resource with an application-state source publishes the application's state, timestamps, exit code, and
-            // process ID instead of its process's or container's, and its URLs as inactive while it isn't Running. Give the
-            // update the values that would otherwise be published, so it doesn't build on the source's values. For
-            // example, a container's snapshot keeps the properties of the previous one, so an orchestrator observation
-            // would otherwise record the source's process ID as the container's. And when the source stops reporting
-            // before the orchestrator observed the instance, the instance falls back to the state that its updates set,
-            // not to the source's last state.
-            var factoryInput = applicationStateTracking?.Unmasked is { } unmasked
-                ? unmasked.ApplyTo(previousState)
-                : previousState;
-            var proposedState = stateFactory(factoryInput);
-            if (applicationStateTracking is not null)
-            {
-                applicationStateTracking = applicationStateTracking.Update(factoryInput, proposedState, isOrchestratorObservation);
-            }
-
             var (newState, stateBeforeParameterWait, isParameterWaitStateActive) =
-                UpdateParameterWaitState(notificationState, proposedState);
-
-            if (applicationStateSource is not null)
-            {
-                // Record what the update would publish without the source, including the display of missing parameter
-                // values, which the source can't replace.
-                applicationStateTracking = applicationStateTracking! with { Unmasked = UnmaskedValues.From(newState) };
-                newState = ApplyApplicationState(resource, resourceId, applicationStateSource, applicationStateTracking, notificationState, newState);
-            }
+                UpdateParameterWaitState(notificationState, stateFactory(previousState));
 
             if (!string.Equals(newState.State?.Text, KnownResourceStates.Waiting, StringComparisons.ResourceState))
             {
@@ -1130,12 +1074,6 @@ public class ResourceNotificationService : IDisposable
                 notificationState.ParameterWaits = null;
             }
 
-            // Record the orchestrator's observation even when the published snapshot doesn't change.
-            if (applicationStateTracking is not null)
-            {
-                notificationState.ApplicationStateTracking = applicationStateTracking;
-            }
-
             // Producers can recompute a snapshot that is identical to the one already published. DCP is
             // the common case: its watches are periodically torn down and re-established, and each fresh
             // watch replays every object that exists, so a resource that never changes again keeps
@@ -1155,7 +1093,6 @@ public class ResourceNotificationService : IDisposable
 
             // Increment the snapshot version, this is a per resource version.
             newState = newState with { Version = notificationState.GetNextVersion() };
-            applicationStatePublished = applicationStateSource is not null;
 
             var previousPublishedState = notificationState.LastSnapshot?.State?.Text;
             notificationState.LastSnapshot = newState;
@@ -1225,9 +1162,7 @@ public class ResourceNotificationService : IDisposable
             }
         }
 
-        return applicationStatePublished && ApplicationStateUpdatePublished is { } applicationStateUpdatePublished
-            ? applicationStateUpdatePublished(resource, resourceId)
-            : Task.CompletedTask;
+        return Task.CompletedTask;
     }
 
     /// <summary>
@@ -1380,97 +1315,6 @@ public class ResourceNotificationService : IDisposable
             Properties = snapshot.Properties.RemoveResourceProperty(KnownProperties.Resource.UnresolvedParameters)
         }, null, false);
     }
-
-    private CustomResourceSnapshot ApplyApplicationState(
-        IResource resource,
-        string resourceId,
-        ResourceApplicationStateAnnotation applicationStateSource,
-        ApplicationStateTracking tracking,
-        ResourceNotificationState notificationState,
-        CustomResourceSnapshot snapshot)
-    {
-        // Aspire's own states always win: the states that a source can't report, and the Starting, Building, and
-        // FailedToStart that Aspire published, while that phase lasts. An orchestrator observation that doesn't end
-        // Aspire's FailedToStart can carry another state, so restore Aspire's.
-        if (IsStateOnlyAspireReports(snapshot.State?.Text))
-        {
-            return MaskUrlsUnlessRunning(snapshot);
-        }
-
-        if (tracking.AspirePhase is { } aspirePhase)
-        {
-            return MaskUrlsUnlessRunning(snapshot.State == aspirePhase ? snapshot : snapshot with { State = aspirePhase });
-        }
-
-        ResourceApplicationState? applicationState;
-        try
-        {
-            applicationState = applicationStateSource.GetApplicationState(new ResourceApplicationStateContext
-            {
-                ResourceInstanceId = resourceId,
-                OrchestratorState = tracking.OrchestratorState,
-                Snapshot = snapshot
-            });
-
-            if (applicationState is not null &&
-                (string.IsNullOrWhiteSpace(applicationState.State?.Text) || IsStateOnlyAspireReports(applicationState.State.Text)))
-            {
-                throw new InvalidOperationException(
-                    $"An application-state source can't report the '{applicationState.State?.Text}' state.");
-            }
-        }
-        catch (Exception ex)
-        {
-            if (!notificationState.ApplicationStateFailureReported)
-            {
-                notificationState.ApplicationStateFailureReported = true;
-                _logger.LogWarning(
-                    ex,
-                    "The application-state source of resource {ResourceName}/{ResourceId} failed. The resource shows the state of its process or container instead.",
-                    resource.Name,
-                    resourceId);
-            }
-
-            applicationState = null;
-        }
-
-        // Without an application state, the instance shows what the orchestrator last observed for its process or
-        // container. Before the orchestrator observed it, the snapshot already carries the state that the instance's
-        // updates set, because each update builds on the unmasked values (see PublishUpdateCoreAsync).
-        if ((applicationState ?? tracking.OrchestratorState) is { } state)
-        {
-            snapshot = snapshot with
-            {
-                State = state.State,
-                ExitCode = state.ExitCode,
-                StartTimeStamp = state.StartTimeStamp,
-                StopTimeStamp = state.StopTimeStamp,
-                Properties = SetProcessId(snapshot.Properties, state.ProcessId)
-            };
-        }
-
-        return MaskUrlsUnlessRunning(snapshot);
-
-        static CustomResourceSnapshot MaskUrlsUnlessRunning(CustomResourceSnapshot snapshot)
-        {
-            if (string.Equals(snapshot.State?.Text, KnownResourceStates.Running, StringComparisons.ResourceState) ||
-                snapshot.Urls.All(static url => url.IsInactive))
-            {
-                return snapshot;
-            }
-
-            return snapshot with { Urls = [.. snapshot.Urls.Select(static url => url.IsInactive ? url : url with { IsInactive = true })] };
-        }
-    }
-
-    // States that only Aspire publishes, whatever an application-state source reports.
-    private static bool IsStateOnlyAspireReports(string? state) =>
-        string.Equals(state, KnownResourceStates.NotStarted, StringComparisons.ResourceState) ||
-        string.Equals(state, KnownResourceStates.Waiting, StringComparisons.ResourceState) ||
-        string.Equals(state, KnownResourceStates.UnresolvedParameters, StringComparisons.ResourceState) ||
-#pragma warning disable CS0618 // The orchestrator still reports hidden resources with the Hidden state.
-        string.Equals(state, KnownResourceStates.Hidden, StringComparisons.ResourceState);
-#pragma warning restore CS0618
 
     private void RecordResourceLifecycleMilestones(
         IResource resource,
@@ -1932,150 +1776,6 @@ public class ResourceNotificationService : IDisposable
         private List<ResourceStartupEvent>? StartupEvents { get; set; }
 
         public List<ResourceStartupEvent> GetOrCreateStartupEvents() => StartupEvents ??= [];
-
-        // Set only for resources with an application-state source.
-        public ApplicationStateTracking? ApplicationStateTracking { get; set; }
-        public bool ApplicationStateFailureReported { get; set; }
-    }
-
-    /// <summary>
-    /// What Aspire tracks for an instance of a resource with an application-state source, apart from the snapshot that
-    /// it publishes.
-    /// </summary>
-    /// <param name="OrchestratorState">The state that the orchestrator last observed for the process or container.</param>
-    /// <param name="AspirePhase">
-    /// The Starting, Building, or FailedToStart state that Aspire published, while that phase lasts.
-    /// </param>
-    /// <param name="Unmasked">
-    /// The values that the instance's last update would have published without the application-state source, or
-    /// <see langword="null"/> before its first update.
-    /// </param>
-    private sealed record ApplicationStateTracking(
-        ResourceApplicationState? OrchestratorState,
-        ResourceStateSnapshot? AspirePhase,
-        UnmaskedValues? Unmasked)
-    {
-        private static readonly string[] s_launchedStates =
-        [
-            ContainerState.Starting,
-            ContainerState.Running,
-            ContainerState.Paused,
-            ContainerState.Stopping,
-            ContainerState.Exited,
-            ExecutableState.Finished,
-            ExecutableState.Terminated
-        ];
-
-        public static ApplicationStateTracking Initial { get; } = new(null, null, null);
-
-        public ApplicationStateTracking Update(CustomResourceSnapshot input, CustomResourceSnapshot proposed, bool isOrchestratorObservation)
-        {
-            var orchestratorState = OrchestratorState;
-            var aspirePhase = AspirePhase;
-            if (isOrchestratorObservation)
-            {
-                orchestratorState = proposed.State is { } state
-                    ? new ResourceApplicationState(state)
-                    {
-                        ExitCode = proposed.ExitCode,
-                        StartTimeStamp = proposed.StartTimeStamp,
-                        StopTimeStamp = proposed.StopTimeStamp,
-                        ProcessId = GetProcessId(proposed.Properties)
-                    }
-                    : null;
-
-                // Aspire's Starting and Building last until the orchestrator next reports the process or container. Its
-                // FailedToStart lasts until the orchestrator reports a process or container that it launched: a start can
-                // fail after the orchestrator created the object, for example when a connection-string handler that runs
-                // after the creation throws, and the process or container then runs anyway.
-                if (aspirePhase is not null &&
-                    (!string.Equals(aspirePhase.Text, KnownResourceStates.FailedToStart, StringComparisons.ResourceState) ||
-                        IsLaunchedState(proposed.State?.Text)))
-                {
-                    aspirePhase = null;
-                }
-            }
-            else if (!ReferenceEquals(proposed.State, input.State))
-            {
-                // An update that sets the state begins or ends one of Aspire's phases. Updates that don't set it keep
-                // the input's state instance.
-                aspirePhase = IsAspirePhase(proposed.State?.Text) ? proposed.State : null;
-            }
-
-            return this with { OrchestratorState = orchestratorState, AspirePhase = aspirePhase };
-
-            static bool IsAspirePhase(string? state) =>
-                string.Equals(state, KnownResourceStates.Starting, StringComparisons.ResourceState) ||
-                string.Equals(state, KnownResourceStates.Building, StringComparisons.ResourceState) ||
-                string.Equals(state, KnownResourceStates.FailedToStart, StringComparisons.ResourceState);
-
-            // The orchestrator's states for a process or container that it launched or is launching. Not Pending or
-            // NotStarted (not started), Building (a container's image is built before the container is created),
-            // FailedToStart, RuntimeUnhealthy (the start waits for the container runtime), or Unknown.
-            static bool IsLaunchedState(string? state) =>
-                state is not null && s_launchedStates.Contains(state, StringComparers.ResourceState);
-
-        }
-    }
-
-    /// <summary>
-    /// The snapshot values that an application-state source replaces, as an instance's update would publish them without
-    /// the source.
-    /// </summary>
-    private sealed record UnmaskedValues(
-        ResourceStateSnapshot? State,
-        int? ExitCode,
-        DateTime? StartTimeStamp,
-        DateTime? StopTimeStamp,
-        ImmutableArray<UrlSnapshot> Urls,
-        int? ProcessId)
-    {
-        public static UnmaskedValues From(CustomResourceSnapshot snapshot) => new(
-            snapshot.State,
-            snapshot.ExitCode,
-            snapshot.StartTimeStamp,
-            snapshot.StopTimeStamp,
-            snapshot.Urls,
-            GetProcessId(snapshot.Properties));
-
-        // Keeps the State instance, so that an update that doesn't set the state still passes the input's instance on
-        // (see ApplicationStateTracking.Update).
-        public CustomResourceSnapshot ApplyTo(CustomResourceSnapshot snapshot) => snapshot with
-        {
-            State = State,
-            ExitCode = ExitCode,
-            StartTimeStamp = StartTimeStamp,
-            StopTimeStamp = StopTimeStamp,
-            Urls = Urls,
-            Properties = SetProcessId(snapshot.Properties, ProcessId)
-        };
-    }
-
-    private static int? GetProcessId(ImmutableArray<ResourcePropertySnapshot> properties)
-    {
-        foreach (var property in properties)
-        {
-            if (string.Equals(property.Name, KnownProperties.Executable.Pid, StringComparisons.ResourcePropertyName))
-            {
-                return property.Value as int?;
-            }
-        }
-
-        return null;
-    }
-
-    private static ImmutableArray<ResourcePropertySnapshot> SetProcessId(ImmutableArray<ResourcePropertySnapshot> properties, int? processId)
-    {
-        // Keep the property's display metadata; only the value belongs to the reported state.
-        for (var i = 0; i < properties.Length; i++)
-        {
-            if (string.Equals(properties[i].Name, KnownProperties.Executable.Pid, StringComparisons.ResourcePropertyName))
-            {
-                return Equals(properties[i].Value, processId) ? properties : properties.SetItem(i, properties[i] with { Value = processId });
-            }
-        }
-
-        return processId is null ? properties : properties.Add(new ResourcePropertySnapshot(KnownProperties.Executable.Pid, processId));
     }
 
     private sealed record ResourceStartupEvent(
