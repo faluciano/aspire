@@ -71,6 +71,22 @@ internal sealed class ResourceConnection(NamedPipeServerStream pipe, byte versio
     }
 
     /// <summary>
+    /// Writes only the type byte of an output record, for a type that the proxy rejects.
+    /// </summary>
+    /// <remarks>
+    /// The proxy ends the connection as soon as it reads a type it does not know, without reading the rest of the record.
+    /// On Windows, a write to this pipe completes only once the proxy has read it, because the pipe has the default buffer
+    /// quota of zero
+    /// (<see href="https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-createnamedpipea#remarks"/>), so
+    /// writing the rest of the record would fail with a broken pipe.
+    /// </remarks>
+    public async Task WriteRecordTypeAsync(byte type)
+    {
+        await pipe.WriteAsync(new[] { type });
+        await pipe.FlushAsync();
+    }
+
+    /// <summary>
     /// Waits until the proxy closes its end of the pipe.
     /// </summary>
     public async Task WaitForProxyToDisconnectAsync()

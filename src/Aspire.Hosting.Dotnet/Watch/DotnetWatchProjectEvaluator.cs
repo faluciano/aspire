@@ -160,18 +160,13 @@ internal sealed partial class DotnetWatchProjectEvaluator : IDotnetWatchProjectE
         }
 
         // Aspire's ordinary builds pass the properties both as environment variables and as global properties
-        // (DotnetProjectBuildCoordinator), and the watcher's builds pass them as environment variables only, so they are
-        // environment variables in both contexts. Projects see them wherever no global property of the same name
-        // applies, for example in a reference from which the common targets remove one; the adapter adds the global
-        // properties of the ordinary context.
-        foreach (var (name, value) in request.Properties)
+        // (DotnetProjectBuildCoordinator), and the watcher's builds pass them, and the configuration, as environment
+        // variables only, so the properties are environment variables in both contexts. Projects see them wherever no
+        // global property of the same name applies, for example in a reference from which the common targets remove one;
+        // the adapter adds the global properties of the ordinary context.
+        foreach (var (name, value) in request.GetPassedEnvironmentVariables())
         {
             environment[name] = value;
-        }
-
-        if (request.Context == DotnetWatchEvaluationContext.Watcher && request.Configuration is { } configuration)
-        {
-            environment["Configuration"] = configuration;
         }
 
         return environment;
@@ -328,11 +323,7 @@ internal sealed partial class DotnetWatchProjectEvaluator : IDotnetWatchProjectE
     // become properties (in the watcher's context) or fail the build (as global properties).
     private static void CheckPropertyNames(DotnetWatchEvaluationRequest request, Dictionary<string, string> environment)
     {
-        var passedNames = request.Properties.Keys.ToList();
-        if (request.Context == DotnetWatchEvaluationContext.Watcher && request.Configuration is not null)
-        {
-            passedNames.Add("Configuration");
-        }
+        var passedNames = request.GetPassedEnvironmentVariables().Select(static variable => variable.Key).ToList();
 
         if (passedNames.FirstOrDefault(static name => !PropertyNameRegex().IsMatch(name)) is { } invalid)
         {

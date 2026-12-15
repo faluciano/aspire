@@ -64,6 +64,7 @@ internal sealed class ProcessRunner(TestLog log, ITestOutputHelper output)
         process.StandardInput.Close();
 
         var timedOut = false;
+        var outputHeldOpen = false;
         using (var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
         {
             timeoutSource.CancelAfter(timeout);
@@ -75,6 +76,13 @@ internal sealed class ProcessRunner(TestLog log, ITestOutputHelper output)
             }
             catch (OperationCanceledException)
             {
+                // If the command itself has exited, the wait timed out only because a process that it started still holds
+                // its output. The kill below can miss that process: on Unix, the tree of an exited process can no longer be
+                // walked, and its children have been reparented
+                // (https://github.com/dotnet/runtime/blob/7d53b559c522fe3173a5ee93019a0a18b14f8f0f/src/libraries/System.Diagnostics.Process/src/System/Diagnostics/Process.Unix.cs#L373-L383).
+                // The result reports this case.
+                outputHeldOpen = process.HasExited;
+
                 // Builds and tools start child processes of their own (MSBuild nodes, for example), so the whole tree ends.
                 try
                 {
@@ -96,6 +104,7 @@ internal sealed class ProcessRunner(TestLog log, ITestOutputHelper output)
             workingDirectory,
             process.HasExited ? process.ExitCode : -1,
             timedOut,
+            timedOut && outputHeldOpen,
             stopwatch.Elapsed,
             ReadOutput());
         log.Append(result.Describe());
@@ -138,6 +147,8 @@ internal sealed class ProcessRunner(TestLog log, ITestOutputHelper output)
 /// <param name="WorkingDirectory">The working directory of the process.</param>
 /// <param name="ExitCode">The exit code, or -1 when the process could not be ended.</param>
 /// <param name="TimedOut">Whether the process was ended because it did not exit in time.</param>
+/// <param name="OutputHeldOpen">Whether the timeout came after the process itself had exited, because a process that it
+/// started kept its output open; that process can still be running.</param>
 /// <param name="Duration">How long the process ran.</param>
 /// <param name="Output">Standard output and standard error, interleaved in the order the lines arrived.</param>
 internal sealed record ProcessResult(
@@ -145,6 +156,7 @@ internal sealed record ProcessResult(
     string WorkingDirectory,
     int ExitCode,
     bool TimedOut,
+    bool OutputHeldOpen,
     TimeSpan Duration,
     string Output)
 {
@@ -158,9 +170,13 @@ internal sealed record ProcessResult(
     /// </summary>
     public string Describe()
     {
-        var outcome = TimedOut
-            ? $"timed out after {Duration.TotalSeconds.ToString("0.0", CultureInfo.InvariantCulture)} s and was ended (exit code {ExitCode})"
-            : $"exited with {ExitCode} after {Duration.TotalSeconds.ToString("0.0", CultureInfo.InvariantCulture)} s";
+        var duration = Duration.TotalSeconds.ToString("0.0", CultureInfo.InvariantCulture);
+        var outcome = (TimedOut, OutputHeldOpen) switch
+        {
+            (true, true) => $"exited with {ExitCode}, but timed out after {duration} s because a process it started kept its output open; that process may still be running",
+            (true, false) => $"timed out after {duration} s and was ended (exit code {ExitCode})",
+            _ => $"exited with {ExitCode} after {duration} s",
+        };
         return $"""
             > {CommandLine}
               in {WorkingDirectory}

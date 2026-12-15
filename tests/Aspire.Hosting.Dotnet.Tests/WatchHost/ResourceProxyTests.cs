@@ -114,7 +114,7 @@ public class ResourceProxyTests(ITestOutputHelper outputHelper)
             ignoreCase ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 
         // On Windows, where names ignore case, CONFIGURATION is the service's own Configuration. Elsewhere it is a
-        // separate variable that the proxy does not have, so it is removed from the service.
+        // separate variable that the proxy does not have, so the request resets it with an empty value.
         var expected = new Dictionary<string, string> { ["Configuration"] = "Debug", ["TMPDIR"] = "/tmp/user", ["MSBuildSDKsPath"] = "" };
         if (!ignoreCase)
         {
@@ -145,7 +145,7 @@ public class ResourceProxyTests(ITestOutputHelper outputHelper)
         };
 
         Assert.Equal(
-            ["--project", EntryPoint, "-p:RunWorkingDirectory=/data/a%3Bb%2Cc%25d", "-e", "SSL_CERT_FILE=/certs/authority.pem"],
+            ["--project", EntryPoint, "-p:RunWorkingDirectory=/data/a%3Bb%2Cc%25d", "-e", "SSL_CERT_DIR=", "-e", "SSL_CERT_FILE=/certs/authority.pem"],
             ResourceLaunchRequest.GetRunOptions(EntryPoint, "/data/a;b,c%d", forwarded));
     }
 
@@ -310,7 +310,7 @@ public class ResourceProxyTests(ITestOutputHelper outputHelper)
         var proxy = ResourceProxy.RunAsync(["--server", server.PipeName, "--entrypoint", EntryPoint], _ => null, new MemoryStream(), error, CancellationToken.None);
         await using var connection = await server.AcceptAsync();
         await connection.AcknowledgeAsync(1);
-        await connection.WriteRecordAsync(3, "unknown");
+        await connection.WriteRecordTypeAsync(3);
 
         Assert.Equal(75, await proxy.DefaultTimeout(TestConstants.LongTimeoutDuration));
         Assert.Equal(

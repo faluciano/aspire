@@ -76,8 +76,19 @@ internal static class ResourceLaunchRequest
     /// <summary>
     /// Adds a reset for each variable named in <paramref name="names"/> (the value of
     /// <see cref="DotnetWatchHostProtocol.RestoreEnvironmentNamesVariable"/>) that <paramref name="environment"/> does not
-    /// set: the proxy's own value, or an empty string, which makes the hot reload agent remove the variable.
+    /// set: the proxy's own value, or an empty string when the proxy has none.
     /// </summary>
+    /// <remarks>
+    /// An empty string is the closest reset that the watcher can deliver. The hot reload agent applies request variables
+    /// inside the service with <c>Environment.SetEnvironmentVariable</c>
+    /// (<see href="https://github.com/dotnet/dotnet/blob/9b8a71a8c36650d8e5f05c24ac8447f151573c0d/src/sdk/src/Dotnet.Watch/HotReloadAgent.Host/Listener.cs#L130-L136"/>),
+    /// which removes a variable for an empty value only on runtimes before .NET 9; since .NET 9 it sets an empty value
+    /// (<see href="https://learn.microsoft.com/dotnet/core/compatibility/core-libraries/9.0/empty-env-variable"/>). The
+    /// request cannot carry a removal, because the watcher sends every value to the agent as a string
+    /// (<see href="https://github.com/dotnet/dotnet/blob/d203efbcc95e6e682202de9bfe890a1bfd20a3f9/src/sdk/src/Dotnet.Watch/HotReloadClient/DefaultHotReloadClient.cs#L202-L216"/>).
+    /// So in a service that runs on .NET 9 or later, a watcher-only variable stays defined with an empty value instead of
+    /// the watcher's.
+    /// </remarks>
     internal static void AddRestoredEnvironment(
         Dictionary<string, string> environment,
         string? names,
@@ -113,9 +124,16 @@ internal static class ResourceLaunchRequest
             options.Add($"-p:RunWorkingDirectory={EscapeMSBuildPropertyValue(workingDirectory)}");
         }
 
+        // An empty trust path is passed too, because it is a setting of its own: OpenSSL uses any value that getenv
+        // returns, so an empty one means no default certificate directory or file
+        // (https://github.com/openssl/openssl/blob/openssl-3.0.0/crypto/x509/by_dir.c#L89-L97,
+        // https://github.com/openssl/openssl/blob/openssl-3.0.0/crypto/x509/by_file.c#L55-L65), and unwatched runs give
+        // it to the service. On Unix, skipping it would leave the watcher's value in the service's process environment.
+        // dotnet run accepts an empty value, for example "-e SSL_CERT_DIR=", and sets the variable to it
+        // (https://github.com/dotnet/sdk/blob/v10.0.100/src/Cli/dotnet/CommonOptions.cs#L354-L380).
         foreach (var name in s_startupVariables)
         {
-            if (forwardedEnvironment.TryGetValue(name, out var value) && !string.IsNullOrEmpty(value))
+            if (forwardedEnvironment.TryGetValue(name, out var value))
             {
                 options.Add("-e");
                 options.Add($"{name}={value}");

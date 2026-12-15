@@ -155,12 +155,19 @@ internal static class EvaluationAdapter
 
     // MSBuild reads these when it first locates its toolset and SDK resolvers, so they are set before any MSBuild type is
     // used (Evaluate is a separate method for that reason). The caller's removed variables are removed here too, so the
-    // evaluation cannot see them even if a client forgot to remove them from this process's environment.
+    // evaluation cannot see them even if a client forgot to remove them from this process's environment. Removal applies
+    // only to inherited values: the passed values are then set again, as in the client's environment, so a name that is
+    // both removed and passed (for example Configuration) keeps its passed value.
     private static void BindSdk(DotnetWatchEvaluationInput input)
     {
         foreach (var name in input.Request.RemovedEnvironmentVariables)
         {
             Environment.SetEnvironmentVariable(name, null);
+        }
+
+        foreach (var (name, value) in input.Request.GetPassedEnvironmentVariables())
+        {
+            Environment.SetEnvironmentVariable(name, value);
         }
 
         var sdkDirectory = Path.TrimEndingDirectorySeparator(input.Sdk.Directory);

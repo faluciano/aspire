@@ -381,6 +381,22 @@ public class DotnetWatchProjectGraphTests(ITestOutputHelper output)
     [Theory]
     [InlineData(10)]
     [InlineData(11)]
+    public async Task PassedValuesWinOverRemovedEnvironmentVariables(int sdkMajor)
+    {
+        using var fixture = DotnetWatchEvaluationFixture.Create(output, sdkMajor);
+        var project = fixture.Project("App", "<PropertyGroup><RunArguments>$(BuildFlavor)</RunArguments></PropertyGroup>");
+        var request = fixture.CreateRequest(Watcher, [project], "Release", new Dictionary<string, string> { ["BuildFlavor"] = "passed" });
+
+        // Removing a name drops only the value inherited from the caller, not the value that the request passes.
+        var graph = await fixture.EvaluateAsync(request with { RemovedEnvironmentVariables = [.. request.RemovedEnvironmentVariables, "Configuration", "BuildFlavor"] });
+
+        Assert.Equal("Release", graph.Projects[project].Properties["Configuration"]);
+        Assert.Equal("passed", graph.Projects[project].Properties["RunArguments"]);
+    }
+
+    [Theory]
+    [InlineData(10)]
+    [InlineData(11)]
     public async Task OutputsAreAnchoredAtTheProjectDirectoryWhateverTheSeparators(int sdkMajor)
     {
         using var fixture = DotnetWatchEvaluationFixture.Create(output, sdkMajor);

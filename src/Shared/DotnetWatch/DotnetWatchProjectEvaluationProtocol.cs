@@ -216,6 +216,24 @@ internal sealed record DotnetWatchEvaluationRequest
     /// modeled build; empty means the <c>dotnet</c> that the environment's <c>PATH</c> finds.
     /// </summary>
     public string DotnetExecutablePath { get; init; } = string.Empty;
+
+    /// <summary>
+    /// Gets the environment variables that the modeled build sets after it drops <see cref="RemovedEnvironmentVariables"/>
+    /// from the caller's environment: the <see cref="Properties"/> and, in the watcher's context, the
+    /// <see cref="Configuration"/>. A name that is both removed and passed therefore keeps its passed value.
+    /// </summary>
+    public IEnumerable<KeyValuePair<string, string>> GetPassedEnvironmentVariables()
+    {
+        foreach (var property in Properties)
+        {
+            yield return property;
+        }
+
+        if (Context == DotnetWatchEvaluationContext.Watcher && Configuration is { } configuration)
+        {
+            yield return new("Configuration", configuration);
+        }
+    }
 }
 
 /// <summary>
