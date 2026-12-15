@@ -1,0 +1,618 @@
+// Licensed to the .NET Foundation under one or more agreements.
+// The .NET Foundation licenses this file to you under the MIT license.
+
+// Checks translated XLF strings returned by OneLoc against their English source.
+//
+//   dotnet run eng/scripts/check-xlf-handbacks.cs -- --base <commit> [--head <commit>] [--report-hand-edits]
+//
+// Only new or changed source/target pairs are checked, so existing translation debt is reported
+// when its pair next changes. Without --head, the working tree is checked, including untracked
+// catalogs. Each finding is one stderr line: <path>:<trans-unit id> [<language>]: <problem>.
+//
+// --report-hand-edits also reports translations that changed to something other than the English
+// while their English source didn't. Outside a OneLoc handback, or a backport that copies one, that's
+// a hand edit, which OneLoc overwrites on its next handback.
+//
+// Exit codes: 0 when every checked pair is valid, 1 when any finding is reported, and 2 when the
+// check can't run. PR CI reports findings without failing because the fix belongs in the English
+// source strings, not in the OneLoc handback.
+
+#:package Spectre.Console
+
+using System.Diagnostics;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Xml;
+using System.Xml.Linq;
+using Spectre.Console;
+
+string? baseArgument = null;
+string? headArgument = null;
+var reportHandEdits = false;
+for (var i = 0; i < args.Length; i++)
+{
+    switch (args[i])
+    {
+        case "--base" when i + 1 < args.Length:
+            baseArgument = args[++i];
+            break;
+        case "--head" when i + 1 < args.Length:
+            headArgument = args[++i];
+            break;
+        case "--report-hand-edits":
+            reportHandEdits = true;
+            break;
+        default:
+            Console.Error.WriteLine($"Unexpected argument: {args[i]}");
+            return 2;
+    }
+}
+
+if (baseArgument is null)
+{
+    Console.Error.WriteLine("Usage: dotnet run eng/scripts/check-xlf-handbacks.cs -- --base <commit> [--head <commit>] [--report-hand-edits]");
+    return 2;
+}
+
+try
+{
+    var workspace = Git(Directory.GetCurrentDirectory(), "rev-parse", "--show-toplevel").TrimEnd('\r', '\n');
+    var baseCommit = Git(workspace, "rev-parse", "--verify", "--end-of-options", $"{baseArgument}^{{commit}}").Trim();
+    var headCommit = headArgument is null ? null : Git(workspace, "rev-parse", "--verify", "--end-of-options", $"{headArgument}^{{commit}}").Trim();
+    string[] revisions = headCommit is null ? [baseCommit] : [baseCommit, headCommit];
+    string[] scope = [":(glob)src/**/*.xlf", ":(glob)extension/loc/xlf/*.xlf"];
+    var changes = Fields(Git(workspace, ["diff", "--name-status", "-z", "--find-renames", "--diff-filter=AMR", .. revisions, "--", .. scope]));
+    var paths = new Dictionary<string, string?>(StringComparer.Ordinal);
+    // Git -z fields: M\0path\0, A\0path\0, or R100\0old-path\0new-path\0.
+    for (var i = 0; i < changes.Length;)
+    {
+        var status = changes[i++];
+        var path = changes[i++];
+        if (status.StartsWith('R'))
+        {
+            paths[changes[i++]] = path;
+        }
+        else
+        {
+            paths[path] = status == "A" ? null : path;
+        }
+    }
+
+    if (headCommit is null)
+    {
+        var basePaths = Fields(Git(workspace, ["ls-tree", "-rz", "--name-only", baseCommit])).ToHashSet(StringComparer.Ordinal);
+        foreach (var path in Fields(Git(workspace, ["ls-files", "-z", "--others", "--exclude-standard", "--", .. scope])))
+        {
+            paths.TryAdd(path, basePaths.Contains(path) ? path : null);
+        }
+    }
+
+    var findings = 0;
+    var errors = 0;
+    var checkedEntries = 0;
+    foreach (var (path, oldPath) in paths.OrderBy(pair => pair.Key, StringComparer.Ordinal))
+    {
+        Dictionary<string, Entry> current;
+        Dictionary<string, Entry> previous;
+        try
+        {
+            current = Read(path, headCommit is null ? File.ReadAllBytes(Path.Combine(workspace, path)) : GitBytes(workspace, "show", $"{headCommit}:{path}"));
+            previous = oldPath is null ? [] : Read(oldPath, GitBytes(workspace, "show", $"{baseCommit}:{oldPath}"));
+        }
+        catch (CheckException error)
+        {
+            // Keep checking other catalogs: one malformed handback shouldn't hide findings in the rest.
+            Console.Error.WriteLine($"XLF handback check could not run: {error.Message}");
+            errors++;
+            continue;
+        }
+
+        foreach (var (key, entry) in current)
+        {
+            if (entry.Target is null || (previous.TryGetValue(key, out var old) && old == entry))
+            {
+                continue;
+            }
+
+            checkedEntries++;
+            // UpdateXlf also resets a target to the English text (state="new") without a source
+            // change, for example when the translation's placeholders no longer match. That's
+            // generated, so only report targets that changed to something other than the English.
+            if (reportHandEdits && old is not null && old.Source == entry.Source && old.Target != entry.Target && entry.Target != entry.Source)
+            {
+                Console.Error.WriteLine($"{path}:{entry.Id} [{entry.Language}]: translation changed but its English source didn't. Unless this copies a OneLoc handback (for example, a backport), OneLoc will overwrite it; fix the English source string or its translator note instead.");
+                findings++;
+            }
+
+            foreach (var problem in Validate(entry))
+            {
+                Console.Error.WriteLine($"{path}:{entry.Id} [{entry.Language}]: {problem}");
+                findings++;
+            }
+        }
+    }
+
+    Console.WriteLine($"Checked {checkedEntries} changed XLF source/target pairs in {paths.Count} files.");
+    return errors > 0 ? 2 : findings > 0 ? 1 : 0;
+}
+catch (Exception error) when (error is CheckException or XmlException or IOException or UnauthorizedAccessException or ArgumentException)
+{
+    Console.Error.WriteLine($"XLF handback check could not run: {error.Message}");
+    return 2;
+}
+
+static Dictionary<string, Entry> Read(string path, byte[] xml)
+{
+    XDocument document;
+    try
+    {
+        // Parse bytes so the XML declaration and BOM determine the encoding.
+        using var reader = XmlReader.Create(new MemoryStream(xml), new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null });
+        document = XDocument.Load(reader);
+    }
+    catch (Exception error) when (error is XmlException or ArgumentException or NotSupportedException)
+    {
+        throw new CheckException($"{path}: {error.Message}");
+    }
+
+    XNamespace ns = "urn:oasis:names:tc:xliff:document:1.2";
+    if (document.Root?.Name != ns + "xliff" || (string?)document.Root.Attribute("version") != "1.2")
+    {
+        throw new CheckException($"{path}: expected an XLIFF 1.2 document");
+    }
+
+    var entries = new Dictionary<string, Entry>(StringComparer.Ordinal);
+    foreach (var file in document.Root.Elements(ns + "file"))
+    {
+        var language = (string?)file.Attribute("target-language");
+        var original = (string?)file.Attribute("original");
+        if (string.IsNullOrWhiteSpace(language) || string.IsNullOrWhiteSpace(original))
+        {
+            throw new CheckException($"{path}: each <file> requires original and target-language attributes");
+        }
+
+        foreach (var unit in file.Descendants(ns + "trans-unit"))
+        {
+            var id = (string?)unit.Attribute("id");
+            var sources = unit.Elements(ns + "source").ToArray();
+            var targets = unit.Elements(ns + "target").ToArray();
+            if (string.IsNullOrWhiteSpace(id) || sources.Length != 1 || targets.Length > 1)
+            {
+                throw new CheckException($"{path}:{id} [{language}]: expected id, one source, and at most one target");
+            }
+
+            // Untranslated units can omit <target>. Keep them, without validating, so a translation
+            // added later is still compared with this English source for --report-hand-edits.
+            var source = sources[0];
+            var target = targets.Length == 0 ? null : targets[0];
+            // Include the original and language: XLIFF can contain multiple <file> elements
+            // that reuse message IDs. Translation state and notes are deliberately not identity.
+            var key = $"{original}\0{language}\0{id}";
+            var entry = new Entry(id, language, source.Value, target?.Value, InlineTags(source), target is null ? "" : InlineTags(target),
+                RendersMarkup: path.StartsWith("src/Aspire.Cli/", StringComparison.Ordinal),
+                RepairsLinkTargets: path.StartsWith("extension/", StringComparison.Ordinal) && original == "package");
+            if (!entries.TryAdd(key, entry))
+            {
+                throw new CheckException($"{path}:{id} [{language}]: duplicate trans-unit");
+            }
+        }
+    }
+
+    return entries;
+}
+
+static string InlineTags(XElement element) =>
+    string.Join("\n", element.Elements().Select(child =>
+        $"{child.Name} {string.Join(" ", child.Attributes().Where(a => !a.IsNamespaceDeclaration).OrderBy(a => a.Name.ToString(), StringComparer.Ordinal).Select(a => $"{a.Name}={a.Value}"))} [{(Tokens.NativeCode.Contains(child.Name.LocalName) ? child.Value : InlineTags(child))}]").Order(StringComparer.Ordinal));
+
+static IEnumerable<string> Validate(Entry entry)
+{
+    // Units without a <target> are never validated; Read keeps them only for --report-hand-edits.
+    var translation = entry.Target ?? throw new InvalidOperationException($"{entry.Id} has no target.");
+
+    if (entry.SourceInline != entry.TargetInline)
+    {
+        yield return "inline XLIFF markup differs from source.";
+    }
+
+    // Tokens that the runtime parses must match exactly as a multiset. Order can change
+    // because translations legitimately reorder placeholders and markup.
+    foreach (var (kind, pattern) in Tokens.Exact)
+    {
+        var source = Matches(pattern, entry.Source);
+        var target = Matches(pattern, translation);
+        if (!source.SequenceEqual(target, StringComparer.Ordinal))
+        {
+            yield return $"{kind} differ from source; expected {Describe(source)}, found {Describe(target)}.";
+        }
+    }
+
+    if (HtmlBalanced(entry.Source) && !HtmlBalanced(translation))
+    {
+        yield return "markup tags are incorrectly nested.";
+    }
+
+    // A stray brace makes string.Format throw even when every placeholder survives, for example
+    // "Hola {0} }". Only check strings whose source is itself a valid format string.
+    if (Matches(Tokens.Exact[0].Pattern, entry.Source).Length > 0 && ValidFormat(entry.Source) && !ValidFormat(translation))
+    {
+        yield return "format string has an invalid format item or an unmatched brace.";
+    }
+
+    var sourceLinks = LinkTargets(entry.Source).Order(StringComparer.Ordinal).ToArray();
+    var targetLinks = LinkTargets(translation).Order(StringComparer.Ordinal).ToArray();
+    // The VS Code import only repairs messages whose English has links; it leaves link-free messages alone.
+    var linksRepaired = entry.RepairsLinkTargets && sourceLinks.Length > 0;
+    if (!linksRepaired && !sourceLinks.SequenceEqual(targetLinks, StringComparer.Ordinal))
+    {
+        yield return $"link targets differ from source; expected {Describe(sourceLinks)}, found {Describe(targetLinks)}.";
+    }
+
+    var sourceTags = SpectreTags(entry.Source);
+    var targetTags = SpectreTags(translation);
+    if (!sourceTags.Order(StringComparer.Ordinal).SequenceEqual(targetTags.Order(StringComparer.Ordinal), StringComparer.Ordinal))
+    {
+        yield return $"Spectre tags differ from source; expected {Describe(sourceTags)}, found {Describe(targetTags)}.";
+    }
+    else if (Balanced(sourceTags) && !Balanced(targetTags))
+    {
+        yield return "Spectre tags are incorrectly nested.";
+    }
+    // When the source is Spectre markup, every unescaped bracket in the target is parsed as a
+    // style, so an extra invalid tag such as [yellow][amarillo]Texto[/] still crashes the CLI.
+    else if ((sourceTags.Count > 0 || entry.RendersMarkup || entry.Source.Contains("[[") || entry.Source.Contains("]]")) &&
+             ParsesAsMarkup(entry.Source) && !ParsesAsMarkup(translation))
+    {
+        yield return "Spectre markup is invalid.";
+    }
+
+    // Literal text users copy (commands, flags, URLs, code) must survive verbatim, but the
+    // translation may change the surrounding quotes or attach particles. For example, Korean
+    // writes "https://aka.ms/aspire)에" and German writes „aspire setup --force“; both keep
+    // the literal intact, so only check that each source occurrence still appears in the target.
+    // When the import repairs link targets, drop them from both sides so a repaired link neither
+    // reports its URL nor satisfies a plain-text copy of the same URL elsewhere in the message.
+    var sourceText = linksRepaired ? WithoutLinkTargets(entry.Source) : entry.Source;
+    var targetText = linksRepaired ? WithoutLinkTargets(translation) : translation;
+    foreach (var (kind, pattern, lead, trail) in Tokens.Verbatim)
+    {
+        var missing = Matches(pattern, sourceText)
+            .Where(token => token.Trim().Length > 0)
+            .GroupBy(token => token, StringComparer.Ordinal)
+            .Where(group => Regex.Count(targetText, $"{lead}{Regex.Escape(group.Key)}{trail}") < group.Count())
+            .Select(group => group.Key)
+            .ToArray();
+        if (missing.Length > 0)
+        {
+            yield return $"{kind} missing from target: {Describe(missing)}.";
+        }
+    }
+}
+
+static string[] Matches(Regex pattern, string text) =>
+    pattern.Matches(text).Where(match => match.Groups["token"].Success)
+        .Select(match => match.Groups["url"].Success ? TrimUrl(match.Groups["token"].Value) : match.Groups["token"].Value.Trim())
+        .Order(StringComparer.Ordinal).ToArray();
+
+static string TrimUrl(string url)
+{
+    // Sentence punctuation is not part of a URL; retain balanced parentheses in paths,
+    // e.g. https://example.test/a_(b), but remove the Markdown destination's closing ')'.
+    url = url.TrimEnd('.', ',', ';', '!', '?', '\u3002', '\uFF0C', '\uFF1B', '\uFF01', '\uFF1F');
+    while (url.EndsWith(')') && url.Count(c => c == ')') > url.Count(c => c == '('))
+    {
+        url = url[..^1];
+    }
+
+    return url;
+}
+
+// Keep each finding on one line so CI can turn it into one annotation.
+static string Describe(IEnumerable<string> tokens) => $"[{string.Join(", ", tokens.Select(token => $"'{token.ReplaceLineEndings("\\n")}'"))}]";
+
+static bool HtmlBalanced(string text)
+{
+    var stack = new Stack<string>();
+    foreach (Match match in Tokens.Exact[1].Pattern.Matches(text))
+    {
+        var tag = match.Groups["token"].Value;
+        var name = Regex.Match(tag, @"^</?([A-Za-z]+)").Groups[1].Value.ToLowerInvariant();
+        if (tag.EndsWith("/>", StringComparison.Ordinal) || name == "br")
+        {
+            continue;
+        }
+
+        if (tag.StartsWith("</", StringComparison.Ordinal))
+        {
+            if (!stack.TryPop(out var open) || open != name)
+            {
+                return false;
+            }
+        }
+        else
+        {
+            stack.Push(name);
+        }
+    }
+
+    return stack.Count == 0;
+}
+
+static bool ParsesAsMarkup(string text)
+{
+    try
+    {
+        _ = new Markup(text);
+        return true;
+    }
+    catch (InvalidOperationException)
+    {
+        return false;
+    }
+}
+
+static bool ValidFormat(string text)
+{
+    // Composite format rules: {{ and }} are literal braces; every other { opens an item that
+    // closes at the next } with no nested {; a lone } is invalid.
+    // https://learn.microsoft.com/dotnet/standard/base-types/composite-formatting#escape-braces
+    for (var i = 0; i < text.Length; i++)
+    {
+        if (text[i] == '}')
+        {
+            if (i + 1 < text.Length && text[i + 1] == '}')
+            {
+                i++;
+                continue;
+            }
+
+            return false;
+        }
+
+        if (text[i] == '{')
+        {
+            if (i + 1 < text.Length && text[i + 1] == '{')
+            {
+                i++;
+                continue;
+            }
+
+            var close = text.IndexOfAny(['{', '}'], i + 1);
+            if (close < 0 || text[close] == '{' || !Tokens.FormatItem.IsMatch(text[(i + 1)..close]))
+            {
+                return false;
+            }
+
+            i = close;
+        }
+    }
+
+    return true;
+}
+
+static List<string> SpectreTags(string text)
+{
+    // [[ and ]] escape literal brackets. Markdown labels such as [Refresh](command:...)
+    // and ordinary bracketed words such as [redacted] are not Spectre styles.
+    // https://spectreconsole.net/markup
+    var tags = new List<string>();
+    foreach (Match match in Tokens.Brackets.Matches(text))
+    {
+        var tag = match.Groups["tag"].Value;
+        if (match.Groups["tag"].Success && !text.AsSpan(match.Index + match.Length).StartsWith("(") &&
+            (tag == "/" || (tag.Length > 0 && Style.TryParse(tag.TrimStart('/'), out _))))
+        {
+            tags.Add(tag);
+        }
+    }
+
+    return tags;
+}
+
+static bool Balanced(IEnumerable<string> tags)
+{
+    var stack = new Stack<string>();
+    foreach (var tag in tags)
+    {
+        if (tag.StartsWith('/'))
+        {
+            if (!stack.TryPop(out var open) || (tag != "/" && tag[1..] != open))
+            {
+                return false;
+            }
+        }
+        else
+        {
+            stack.Push(tag);
+        }
+    }
+
+    return stack.Count == 0;
+}
+
+static bool Escaped(string text, int index)
+{
+    var backslashes = 0;
+    while (index - backslashes > 0 && text[index - backslashes - 1] == '\\')
+    {
+        backslashes++;
+    }
+
+    return backslashes % 2 == 1;
+}
+
+static IEnumerable<string> LinkTargets(string text) =>
+    LinkSpans(text).Select(link => link.Complete ? text[link.Start..link.End] : $"{text[link.Start..link.End]} (incomplete link)");
+
+static string WithoutLinkTargets(string text)
+{
+    var result = new StringBuilder(text);
+    foreach (var link in LinkSpans(text).Reverse())
+    {
+        result.Remove(link.Start, link.End - link.Start);
+    }
+
+    return result.ToString();
+}
+
+static IEnumerable<(int Start, int End, bool Complete)> LinkSpans(string text)
+{
+    // Markdown: [translated label](command:aspire-vscode.add), including nested
+    // parentheses in URLs and backslash-escaped parentheses. Keep the destination verbatim.
+    // Markdown treats "\[" and "\]" as literal text, and a stray "]" can't close a later
+    // "[", so track unescaped openers without letting the count go negative.
+    var openers = 0;
+    var links = new List<(int Start, int End, bool Complete)>();
+    for (var i = 0; i < text.Length; i++)
+    {
+        if (Escaped(text, i) || (text[i] != '[' && text[i] != ']'))
+        {
+            continue;
+        }
+
+        if (text[i] == '[')
+        {
+            openers++;
+            continue;
+        }
+
+        var opened = openers > 0;
+        openers = Math.Max(0, openers - 1);
+        if (i + 1 >= text.Length || text[i + 1] != '(')
+        {
+            continue;
+        }
+
+        var start = i + 2;
+        var depth = 1;
+        var end = start;
+        for (; end < text.Length && depth > 0; end++)
+        {
+            if (text[end] == '\\')
+            {
+                end++;
+            }
+            else if (text[end] == '(')
+            {
+                depth++;
+            }
+            else if (text[end] == ')')
+            {
+                depth--;
+            }
+        }
+
+        // A link needs an unmatched '[' before "](" and a closing ')'. Mark broken shapes so
+        // "Añadir](command:x)" or "[Añadir](command:x" doesn't match the source destination.
+        var closed = depth == 0;
+        links.Add((start, closed ? end - 1 : Math.Min(end, text.Length), opened && closed));
+        i = closed ? end - 1 : text.Length;
+    }
+
+    return links;
+}
+
+static string[] Fields(string text) => text.Split('\0', StringSplitOptions.RemoveEmptyEntries);
+
+static byte[] GitBytes(string workspace, params string[] arguments)
+{
+    var start = new ProcessStartInfo("git") { WorkingDirectory = workspace, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
+    start.ArgumentList.Add("--no-pager");
+    foreach (var argument in arguments)
+    {
+        start.ArgumentList.Add(argument);
+    }
+
+    using var process = Process.Start(start) ?? throw new CheckException("could not start git");
+    var error = process.StandardError.ReadToEndAsync();
+    using var output = new MemoryStream();
+    process.StandardOutput.BaseStream.CopyTo(output);
+    process.WaitForExit();
+    if (process.ExitCode != 0)
+    {
+        throw new CheckException($"git {string.Join(' ', arguments)} failed: {error.GetAwaiter().GetResult().Trim()}");
+    }
+
+    return output.ToArray();
+}
+
+static string Git(string workspace, params string[] arguments)
+{
+    var start = new ProcessStartInfo("git") { WorkingDirectory = workspace, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, StandardOutputEncoding = Encoding.UTF8 };
+    start.ArgumentList.Add("--no-pager");
+    foreach (var argument in arguments)
+    {
+        start.ArgumentList.Add(argument);
+    }
+
+    try
+    {
+        using var process = Process.Start(start) ?? throw new CheckException("could not start git");
+        // Drain both streams concurrently so large catalogs cannot fill a pipe and deadlock.
+        var error = process.StandardError.ReadToEndAsync();
+        var output = process.StandardOutput.ReadToEnd();
+        process.WaitForExit();
+        if (process.ExitCode != 0)
+        {
+            throw new CheckException($"git {string.Join(' ', arguments)} failed: {error.GetAwaiter().GetResult().Trim()}");
+        }
+
+        return output;
+    }
+    catch (System.ComponentModel.Win32Exception error)
+    {
+        throw new CheckException($"could not start git: {error.Message}");
+    }
+}
+
+static class Tokens
+{
+    // These XLIFF 1.2 inline elements hold native code (e.g. <ph id="1">%s</ph>) that must not change;
+    // <g>, <mrk>, and <sub> hold translatable text. https://docs.oasis-open.org/xliff/v1.2/os/xliff-core.html#Struct_InLine
+    public static readonly HashSet<string> NativeCode = ["ph", "bpt", "ept", "it"];
+
+    // Consume escaped braces first: {{0}} is literal, {{{name}}} contains {name}.
+    // Composite items can include alignment and format, e.g. {0,-8:N2}.
+    // https://learn.microsoft.com/dotnet/standard/base-types/composite-formatting
+    private const string Item = @"(?:[0-9]+|[A-Za-z_][\w.]*) *(?:, *-?[0-9]+ *)?(?::[^{}]*)?";
+
+    // The text between an item's braces, for example "0", "name", "0,-8:N2"; "" and "0," are invalid.
+    public static readonly Regex FormatItem = new($@"\A{Item}\z");
+
+    public static readonly (string Kind, Regex Pattern)[] Exact =
+    [
+        ("placeholders", new($@"\{{\{{|\{{(?<token>{Item})\}}")),
+        // Only real HTML elements: usage text such as `aspire <command>` and prose such as
+        // <Log capture paused at {0}> is translatable.
+        ("markup tags", new(@"(?<token></?(?:a|abbr|b|br|code|div|em|i|kbd|li|ol|p|pre|span|strong|sub|sup|u|ul)(?:\s+[\w-]+(?:=(?:""[^""]*""|'[^']*'|[^\s>]+))?)*\s*/?>)", RegexOptions.IgnoreCase)),
+    ];
+
+    // Each source match must appear verbatim in the target between the lead and trail boundaries,
+    // so a changed literal (--no--all, --allow, aspire ps2, aspire.html, aspire.dev:8443) isn't
+    // accepted just because the source text is a substring of it.
+    public static readonly (string Kind, Regex Pattern, string Lead, string Trail)[] Verbatim =
+    [
+        // The content of a code span, which must survive even if the translation swaps backticks
+        // for quotes in plain-text help. A span closes at a backtick run of the same length, so
+        // ``foo`bar`` is one span. A fenced block's language line isn't part of its content.
+        // https://spec.commonmark.org/0.31.2/#code-spans
+        ("code spans", new(@"(?<!`)(?<t>`+)(?!`)(?:[A-Za-z]*\n(?=[\s\S]*?\n\k<t>))?(?<token>(?:(?!\k<t>)[\s\S])+?)(?<!`)\k<t>(?!`)"), "(?<![A-Za-z0-9_-])", "(?![A-Za-z0-9_-])"),
+        ("flags", new(@"(?<![\w-])(?<token>--[A-Za-z][A-Za-z0-9-]*)"), @"(?<![\w-])", "(?![A-Za-z0-9-])"),
+        // Sentence punctuation can follow a URL, but not when more URL text follows it.
+        ("URLs", new("""(?<token>(?<url>)https?://[^\s<>"'`“”«»\[\]]+)"""), "", "(?![A-Za-z0-9/_~%#?=&+(-]|[.:,;!][A-Za-z0-9/_~%#?=&+-])"),
+        // Commands quoted in source text, for example 'aspire config list --all'. The target may
+        // use language-specific quotes, so only the command itself is compared.
+        ("commands", new("""(?<q>['"])(?<token>(?:aspire|dotnet|npm|npx|docker|podman|az|git|wslc)\s+(?:(?!\k<q>)[^\r\n])+)\k<q>"""), @"(?<![\w-])", @"(?![\w-])"),
+    ];
+
+    public static readonly Regex Brackets = new(@"\[\[|\]\]|\[(?<tag>[^\[\]\r\n]*)\]");
+}
+
+// RendersMarkup marks catalogs whose strings the CLI may pass to Spectre even without tags in
+// the English text (for example, a caller wraps the resource in [yellow]...[/]).
+// RepairsLinkTargets marks the VS Code manifest section (original="package"): `yarn run localize`
+// restores every Markdown link destination from the English source on import and drops the
+// translation if the links still don't match (see extension/gulpfile.js), so a translated
+// destination never reaches users. Runtime strings (original="bundle") aren't repaired.
+sealed record Entry(string Id, string Language, string Source, string? Target, string SourceInline, string TargetInline, bool RendersMarkup, bool RepairsLinkTargets);
+sealed class CheckException(string message) : Exception(message);

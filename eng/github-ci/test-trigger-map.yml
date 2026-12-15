@@ -26,6 +26,7 @@
 #   job:cli-starter-validation tests.yml cli_starter_validation_* (6 platforms)
 #   job:native-dashboard-validation tests.yml native_dashboard_validation_* (6 platforms)
 #   job:resx-translator-notes  tests.yml resx_translator_notes (PR source text)
+#   job:xlf-handbacks          tests.yml xlf_handbacks (report-only translation check)
 #   job:deployment-e2e         deployment-tests.yml      (schedule/dispatch-only today)
 #   DOTNET_TESTS               every .NET test project in the PR run-tests.yml matrix, but no
 #                              non-.NET PR-gated jobs
@@ -595,6 +596,19 @@ path_rules:
       - eng/scripts/check-resx-translator-notes.cs
     targets: [test:Infrastructure.Tests, job:resx-translator-notes]
     reason: checker behavior tests and the PR RESX check
+
+  # OneLoc handback PRs change only XLF files, including the VS Code extension catalogs.
+  - paths:
+      - src/**/*.xlf
+      - extension/loc/xlf/*.xlf
+      - eng/github-ci/resolve-comparison-base.sh
+    targets: [job:xlf-handbacks]
+    reason: report translations that break text preserved from the English source
+
+  - paths:
+      - eng/scripts/check-xlf-handbacks.cs
+    targets: [test:Infrastructure.Tests, job:xlf-handbacks]
+    reason: checker behavior tests and the PR XLF report
 
   # --- Infrastructure.Tests-only inputs ----------------------------------------------------
   # Keep inputs grouped by their current coverage so test ownership and obsolete checks are visible.

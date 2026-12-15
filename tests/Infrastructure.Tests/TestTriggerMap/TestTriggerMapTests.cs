@@ -160,8 +160,24 @@ public sealed class TestTriggerMapTests
         Assert.Equal(expected, result.Jobs.Contains("job:resx-translator-notes"));
     }
 
-    [Fact]
-    public void ResxTranslatorNotesJobScriptsSelectTheJob()
+    [Theory]
+    [InlineData("src/Aspire.Cli/Resources/xlf/InteractionServiceStrings.es.xlf", true)]
+    [InlineData("src/Aspire.Hosting.NewIntegration/Resources/xlf/Messages.ja.xlf", true)]
+    [InlineData("extension/loc/xlf/aspire-vscode.pl.xlf", true)]
+    [InlineData("src/Aspire.Cli/Resources/InteractionServiceStrings.Designer.cs", false)]
+    public void XlfHandbacksSelectionCoversTranslationOnlyChanges(string path, bool expected)
+    {
+        var result = SelectWithRealMap(path);
+
+        Assert.False(result.SelectsAll);
+        Assert.Empty(result.UnmatchedFiles);
+        Assert.Equal(expected, result.Jobs.Contains("job:xlf-handbacks"));
+    }
+
+    [Theory]
+    [InlineData("resx_translator_notes", "job:resx-translator-notes", "eng/scripts/check-resx-translator-notes.cs")]
+    [InlineData("xlf_handbacks", "job:xlf-handbacks", "eng/scripts/check-xlf-handbacks.cs")]
+    public void TranslationJobScriptsSelectTheirJob(string jobName, string target, string checker)
     {
         var workflow = new YamlStream();
         using (var reader = new StringReader(File.ReadAllText(Path.Combine(RepoRoot.Path, ".github", "workflows", "tests.yml"))))
@@ -171,7 +187,7 @@ public sealed class TestTriggerMapTests
 
         var root = Assert.IsType<YamlMappingNode>(workflow.Documents[0].RootNode);
         var jobs = Assert.IsType<YamlMappingNode>(root.Children[new YamlScalarNode("jobs")]);
-        var job = Assert.IsType<YamlMappingNode>(jobs.Children[new YamlScalarNode("resx_translator_notes")]);
+        var job = Assert.IsType<YamlMappingNode>(jobs.Children[new YamlScalarNode(jobName)]);
         var steps = Assert.IsType<YamlSequenceNode>(job.Children[new YamlScalarNode("steps")]);
         // Collect every repository script the job runs, for example:
         //   ./dotnet.sh run eng/scripts/check-resx-translator-notes.cs -- --base ...
@@ -186,13 +202,13 @@ public sealed class TestTriggerMapTests
             .Distinct(StringComparer.Ordinal)
             .ToArray();
 
-        Assert.Contains("eng/scripts/check-resx-translator-notes.cs", scripts);
+        Assert.Contains(checker, scripts);
         Assert.All(scripts, script =>
         {
             Assert.True(File.Exists(Path.Combine(RepoRoot.Path, script)), $"{script} does not exist.");
             var result = SelectWithRealMap(script);
             Assert.False(result.SelectsAll, $"{script} unexpectedly selected ALL: {result.EscalationReason}");
-            Assert.Contains("job:resx-translator-notes", result.Jobs);
+            Assert.Contains(target, result.Jobs);
         });
     }
 
@@ -237,7 +253,7 @@ public sealed class TestTriggerMapTests
     {
         {
             "eng/github-ci/resolve-comparison-base.sh",
-            ["test:Infrastructure.Tests", "job:resx-translator-notes"]
+            ["test:Infrastructure.Tests", "job:resx-translator-notes", "job:xlf-handbacks"]
         },
         {
             "eng/scripts/check-resx-translator-notes.cs",
