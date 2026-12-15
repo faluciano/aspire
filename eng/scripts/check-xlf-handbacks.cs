@@ -29,6 +29,7 @@ using Spectre.Console;
 string? baseArgument = null;
 string? headArgument = null;
 var reportHandEdits = false;
+const string HandEditAdvice = "Unless this copies a OneLoc handback (for example, a backport), OneLoc will overwrite it. To get it retranslated, change the translator note, or give the string a new key with the same English.";
 for (var i = 0; i < args.Length; i++)
 {
     switch (args[i])
@@ -87,6 +88,15 @@ try
         }
     }
 
+    // The VS Code import (`yarn run localize`) restores manifest link destinations from English, so
+    // a translated destination never reaches users. Only skip those destinations when the checked
+    // revision has that repair; it's extension/gulpfile.js's restoreLinkTargets.
+    const string gulpfile = "extension/gulpfile.js";
+    var gulp = headCommit is null
+        ? (File.Exists(Path.Combine(workspace, gulpfile)) ? File.ReadAllText(Path.Combine(workspace, gulpfile)) : "")
+        : Git(workspace, "ls-tree", "--name-only", headCommit, "--", gulpfile).Length == 0 ? "" : Encoding.UTF8.GetString(GitBytes(workspace, "show", $"{headCommit}:{gulpfile}"));
+    var importRepairsLinks = gulp.Contains("restoreLinkTargets", StringComparison.Ordinal);
+
     var findings = 0;
     var errors = 0;
     var checkedEntries = 0;
@@ -96,8 +106,8 @@ try
         Dictionary<string, Entry> previous;
         try
         {
-            current = Read(path, headCommit is null ? File.ReadAllBytes(Path.Combine(workspace, path)) : GitBytes(workspace, "show", $"{headCommit}:{path}"));
-            previous = oldPath is null ? [] : Read(oldPath, GitBytes(workspace, "show", $"{baseCommit}:{oldPath}"));
+            current = Read(path, headCommit is null ? File.ReadAllBytes(Path.Combine(workspace, path)) : GitBytes(workspace, "show", $"{headCommit}:{path}"), importRepairsLinks);
+            previous = oldPath is null ? [] : Read(oldPath, GitBytes(workspace, "show", $"{baseCommit}:{oldPath}"), importRepairsLinks);
         }
         catch (CheckException error)
         {
@@ -109,7 +119,20 @@ try
 
         foreach (var (key, entry) in current)
         {
-            if (entry.Target is null || (previous.TryGetValue(key, out var old) && old == entry))
+            previous.TryGetValue(key, out var old);
+            if (reportHandEdits && old?.Target is not null && entry.Target is null && old.Source == entry.Source)
+            {
+                Console.Error.WriteLine($"{path}:{entry.Id} [{entry.Language}]: translation was removed but its English source didn't change. {HandEditAdvice}");
+                findings++;
+                continue;
+            }
+
+            // A note change makes UpdateXlf mark the unit needs-review-translation, and OneLoc can
+            // return it as state="translated" with the same text. Check it again then, so a string
+            // sent back for review still reports if its translation is still broken.
+            var unchanged = old is not null && old with { State = entry.State } == entry;
+            var reviewed = unchanged && old!.State != entry.State && entry.State is not (null or "new") && !entry.State.StartsWith("needs-", StringComparison.Ordinal);
+            if (entry.Target is null || (unchanged && !reviewed))
             {
                 continue;
             }
@@ -120,7 +143,7 @@ try
             // generated, so only report targets that changed to something other than the English.
             if (reportHandEdits && old is not null && old.Source == entry.Source && old.Target != entry.Target && entry.Target != entry.Source)
             {
-                Console.Error.WriteLine($"{path}:{entry.Id} [{entry.Language}]: translation changed but its English source didn't. Unless this copies a OneLoc handback (for example, a backport), OneLoc will overwrite it; fix the English source string or its translator note instead.");
+                Console.Error.WriteLine($"{path}:{entry.Id} [{entry.Language}]: translation changed but its English source didn't. {HandEditAdvice}");
                 findings++;
             }
 
@@ -141,7 +164,7 @@ catch (Exception error) when (error is CheckException or XmlException or IOExcep
     return 2;
 }
 
-static Dictionary<string, Entry> Read(string path, byte[] xml)
+static Dictionary<string, Entry> Read(string path, byte[] xml, bool importRepairsLinks)
 {
     XDocument document;
     try
@@ -189,8 +212,9 @@ static Dictionary<string, Entry> Read(string path, byte[] xml)
             // that reuse message IDs. Translation state and notes are deliberately not identity.
             var key = $"{original}\0{language}\0{id}";
             var entry = new Entry(id, language, source.Value, target?.Value, InlineTags(source), target is null ? "" : InlineTags(target),
+                (string?)target?.Attribute("state"),
                 RendersMarkup: path.StartsWith("src/Aspire.Cli/", StringComparison.Ordinal),
-                RepairsLinkTargets: path.StartsWith("extension/", StringComparison.Ordinal) && original == "package");
+                RepairsLinkTargets: importRepairsLinks && path.StartsWith("extension/", StringComparison.Ordinal) && original == "package");
             if (!entries.TryAdd(key, entry))
             {
                 throw new CheckException($"{path}:{id} [{language}]: duplicate trans-unit");
@@ -242,10 +266,34 @@ static IEnumerable<string> Validate(Entry entry)
     var sourceLinks = LinkTargets(entry.Source).Order(StringComparer.Ordinal).ToArray();
     var targetLinks = LinkTargets(translation).Order(StringComparer.Ordinal).ToArray();
     // The VS Code import only repairs messages whose English has links; it leaves link-free messages alone.
+    // It can only restore destinations of links that are still there, and it drops the translation
+    // (so users see English) when the links don't line up, so still report missing or broken links.
     var linksRepaired = entry.RepairsLinkTargets && sourceLinks.Length > 0;
-    if (!linksRepaired && !sourceLinks.SequenceEqual(targetLinks, StringComparer.Ordinal))
+    if (linksRepaired)
+    {
+        if (targetLinks.Length != sourceLinks.Length || targetLinks.Any(link => link.EndsWith(" (incomplete link)", StringComparison.Ordinal)))
+        {
+            yield return $"links differ from source; expected {sourceLinks.Length} links, found {Describe(targetLinks)}. `yarn run localize` can't repair this and drops the translation.";
+        }
+    }
+    else if (!sourceLinks.SequenceEqual(targetLinks, StringComparer.Ordinal))
     {
         yield return $"link targets differ from source; expected {Describe(sourceLinks)}, found {Describe(targetLinks)}.";
+    }
+
+    // [](url) renders as a link with nothing to click.
+    if (EmptyLinkLabels(translation) > EmptyLinkLabels(entry.Source))
+    {
+        yield return "a link has no text.";
+    }
+
+    // Losing a ``` fence turns the rest of a Markdown message into code, or code into prose,
+    // even when every token inside survives.
+    var sourceFences = Tokens.Fence.Count(entry.Source);
+    var targetFences = Tokens.Fence.Count(translation);
+    if (sourceFences != targetFences)
+    {
+        yield return $"code fences differ from source; expected {sourceFences}, found {targetFences}.";
     }
 
     var sourceTags = SpectreTags(entry.Source);
@@ -263,17 +311,17 @@ static IEnumerable<string> Validate(Entry entry)
     else if ((sourceTags.Count > 0 || entry.RendersMarkup || entry.Source.Contains("[[") || entry.Source.Contains("]]")) &&
              ParsesAsMarkup(entry.Source) && !ParsesAsMarkup(translation))
     {
-        yield return "Spectre markup is invalid.";
+        yield return "Spectre markup is invalid; the CLI throws if it renders this string as markup.";
     }
 
     // Literal text users copy (commands, flags, URLs, code) must survive verbatim, but the
     // translation may change the surrounding quotes or attach particles. For example, Korean
     // writes "https://aka.ms/aspire)에" and German writes „aspire setup --force“; both keep
     // the literal intact, so only check that each source occurrence still appears in the target.
-    // When the import repairs link targets, drop them from both sides so a repaired link neither
-    // reports its URL nor satisfies a plain-text copy of the same URL elsewhere in the message.
-    var sourceText = linksRepaired ? WithoutLinkTargets(entry.Source) : entry.Source;
-    var targetText = linksRepaired ? WithoutLinkTargets(translation) : translation;
+    // Link destinations were compared above, so drop them from both sides: a changed link isn't
+    // reported twice, and a link's URL doesn't satisfy a plain-text copy of it elsewhere.
+    var sourceText = WithoutLinkTargets(entry.Source);
+    var targetText = WithoutLinkTargets(translation);
     foreach (var (kind, pattern, lead, trail) in Tokens.Verbatim)
     {
         var missing = Matches(pattern, sourceText)
@@ -441,6 +489,9 @@ static bool Escaped(string text, int index)
     return backslashes % 2 == 1;
 }
 
+static int EmptyLinkLabels(string text) =>
+    LinkSpans(text).Count(link => link.Complete && text[(link.LabelStart + 1)..(link.Start - 2)].Trim().Length == 0);
+
 static IEnumerable<string> LinkTargets(string text) =>
     LinkSpans(text).Select(link => link.Complete ? text[link.Start..link.End] : $"{text[link.Start..link.End]} (incomplete link)");
 
@@ -455,14 +506,14 @@ static string WithoutLinkTargets(string text)
     return result.ToString();
 }
 
-static IEnumerable<(int Start, int End, bool Complete)> LinkSpans(string text)
+static IEnumerable<(int LabelStart, int Start, int End, bool Complete)> LinkSpans(string text)
 {
     // Markdown: [translated label](command:aspire-vscode.add), including nested
     // parentheses in URLs and backslash-escaped parentheses. Keep the destination verbatim.
     // Markdown treats "\[" and "\]" as literal text, and a stray "]" can't close a later
-    // "[", so track unescaped openers without letting the count go negative.
-    var openers = 0;
-    var links = new List<(int Start, int End, bool Complete)>();
+    // "[", so track unescaped openers and ignore a "]" with no opener.
+    var openers = new Stack<int>();
+    var links = new List<(int LabelStart, int Start, int End, bool Complete)>();
     for (var i = 0; i < text.Length; i++)
     {
         if (Escaped(text, i) || (text[i] != '[' && text[i] != ']'))
@@ -472,12 +523,11 @@ static IEnumerable<(int Start, int End, bool Complete)> LinkSpans(string text)
 
         if (text[i] == '[')
         {
-            openers++;
+            openers.Push(i);
             continue;
         }
 
-        var opened = openers > 0;
-        openers = Math.Max(0, openers - 1);
+        var opened = openers.TryPop(out var labelStart);
         if (i + 1 >= text.Length || text[i + 1] != '(')
         {
             continue;
@@ -505,7 +555,7 @@ static IEnumerable<(int Start, int End, bool Complete)> LinkSpans(string text)
         // A link needs an unmatched '[' before "](" and a closing ')'. Mark broken shapes so
         // "Añadir](command:x)" or "[Añadir](command:x" doesn't match the source destination.
         var closed = depth == 0;
-        links.Add((start, closed ? end - 1 : Math.Min(end, text.Length), opened && closed));
+        links.Add((opened ? labelStart : i, start, closed ? end - 1 : Math.Min(end, text.Length), opened && closed));
         i = closed ? end - 1 : text.Length;
     }
 
@@ -605,14 +655,18 @@ static class Tokens
         ("commands", new("""(?<q>['"])(?<token>(?:aspire|dotnet|npm|npx|docker|podman|az|git|wslc)\s+(?:(?!\k<q>)[^\r\n])+)\k<q>"""), @"(?<![\w-])", @"(?![\w-])"),
     ];
 
+    // An opening or closing ``` (or longer) fence line in Markdown.
+    public static readonly Regex Fence = new(@"^[ \t]*```", RegexOptions.Multiline);
+
     public static readonly Regex Brackets = new(@"\[\[|\]\]|\[(?<tag>[^\[\]\r\n]*)\]");
 }
 
 // RendersMarkup marks catalogs whose strings the CLI may pass to Spectre even without tags in
 // the English text (for example, a caller wraps the resource in [yellow]...[/]).
-// RepairsLinkTargets marks the VS Code manifest section (original="package"): `yarn run localize`
+// RepairsLinkTargets marks the VS Code manifest section (original="package") when the checked
+// revision's import has the repair: `yarn run localize`
 // restores every Markdown link destination from the English source on import and drops the
 // translation if the links still don't match (see extension/gulpfile.js), so a translated
 // destination never reaches users. Runtime strings (original="bundle") aren't repaired.
-sealed record Entry(string Id, string Language, string Source, string? Target, string SourceInline, string TargetInline, bool RendersMarkup, bool RepairsLinkTargets);
+sealed record Entry(string Id, string Language, string Source, string? Target, string SourceInline, string TargetInline, string? State, bool RendersMarkup, bool RepairsLinkTargets);
 sealed class CheckException(string message) : Exception(message);

@@ -413,7 +413,7 @@
   <data name="LegacySettingsDetectedFix" xml:space="preserve">
     <value>Run 'aspire init' (or any aspire run/add/update/pipeline command) to migrate to aspire.config.json.
 The legacy file continues to work — this is a non-blocking warning.</value>
-    <comment>'aspire init' is a command and aspire.config.json is a file name; keep them unchanged.</comment>
+    <comment>'aspire init' is a command, and run, add, update and pipeline are aspire commands; keep them and the aspire prefix unchanged. aspire.config.json is a file name; keep it unchanged.</comment>
   </data>
   <data name="LegacyTypeScriptAppHostMessageFormat" xml:space="preserve">
     <value>Legacy 'apphost.ts' layout detected at {0}</value>

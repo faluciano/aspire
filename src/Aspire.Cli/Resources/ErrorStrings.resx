@@ -150,7 +150,7 @@
   </data>
   <data name="ReservedLogFilePath" xml:space="preserve">
     <value>The --log-file path '{0}' is reserved. Choose a path outside the Aspire home's logs and cli directories.</value>
-    <comment>{0} is the rejected log file path. --log-file is a command-line option; keep it unchanged.</comment>
+    <comment>{0} is the rejected log file path. --log-file is a command-line option, and logs and cli are directory names; keep them unchanged.</comment>
   </data>
   <data name="UnsupportedLocaleProvided" xml:space="preserve">
     <value>Unsupported locale {0} provided will not be used. Supported locales are: {1}.</value>

@@ -325,7 +325,7 @@
       <trans-unit id="ReservedLogFilePath">
         <source>The --log-file path '{0}' is reserved. Choose a path outside the Aspire home's logs and cli directories.</source>
         <target state="needs-review-translation">--log-file 경로 '{0}'은(는) 예약되어 있습니다. Aspire 홈의 logs 및 cli 디렉터리 외부에 있는 경로를 선택하세요.</target>
-        <note>{0} is the rejected log file path. --log-file is a command-line option; keep it unchanged.</note>
+        <note>{0} is the rejected log file path. --log-file is a command-line option, and logs and cli are directory names; keep them unchanged.</note>
       </trans-unit>
       <trans-unit id="SdkExportGeneratorPackageNotExportable">
         <source>SDK API export cannot export {0} because that package supplies the selected language's code generator instead of an integration API surface.</source>

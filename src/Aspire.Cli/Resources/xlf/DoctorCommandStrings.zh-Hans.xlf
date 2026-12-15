@@ -592,7 +592,7 @@
 The legacy file continues to work — this is a non-blocking warning.</source>
         <target state="needs-review-translation">运行 'aspire init' (或任意 aspire run/add/update/pipeline 命令)以迁移到 aspire.config.json。
 旧版文件将继续工作 - 这是一个非阻塞警告。</target>
-        <note>'aspire init' is a command and aspire.config.json is a file name; keep them unchanged.</note>
+        <note>'aspire init' is a command, and run, add, update and pipeline are aspire commands; keep them and the aspire prefix unchanged. aspire.config.json is a file name; keep it unchanged.</note>
       </trans-unit>
       <trans-unit id="LegacySettingsDetectedMessageFormat">
         <source>Legacy .aspire/settings.json detected at {0}</source>

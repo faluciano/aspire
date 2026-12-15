@@ -912,7 +912,7 @@ jobs:
               cat "$findings"
               echo '```'
             else
-              echo "These translations don't preserve text from their English source, or were edited by hand. Fix or reword the English source string (and its translator note) so OneLoc retranslates it; OneLoc overwrites hand-edited translations. This check doesn't block the PR."
+              echo "These translations don't preserve text from their English source, or were edited by hand. Don't fix the translation: OneLoc overwrites hand edits. To get a string retranslated, change its translator note to say what has to stay unchanged; if the note is already right, give the string a new key with the same English. See \"Translation handback report\" in docs/contributing.md. This check doesn't block the PR."
               echo
               echo '```text'
               cat "$findings"

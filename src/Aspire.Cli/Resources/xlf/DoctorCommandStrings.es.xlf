@@ -592,7 +592,7 @@
 The legacy file continues to work — this is a non-blocking warning.</source>
         <target state="needs-review-translation">Ejecute "runtime init" (o cualquier comando run/add/update/pipeline) para migrar a aspire.config.json.
 El archivo heredado sigue funcionando; se trata de una advertencia que no impide la ejecución.</target>
-        <note>'aspire init' is a command and aspire.config.json is a file name; keep them unchanged.</note>
+        <note>'aspire init' is a command, and run, add, update and pipeline are aspire commands; keep them and the aspire prefix unchanged. aspire.config.json is a file name; keep it unchanged.</note>
       </trans-unit>
       <trans-unit id="LegacySettingsDetectedMessageFormat">
         <source>Legacy .aspire/settings.json detected at {0}</source>

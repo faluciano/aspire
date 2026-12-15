@@ -73,6 +73,8 @@ public sealed class CheckXlfHandbacksTests : IDisposable
     [InlineData("Go to https://aka.ms/aspire", "Ve a https://aka.ms/aspirar", "URLs")]
     [InlineData("Use <b><i>text</i></b>", "Usa <b>texto</b>", "markup tags")]
     [InlineData("[bold][yellow]text[/yellow][/bold]", "[bold][yellow]texto[/bold][/yellow]", "incorrectly nested")]
+    [InlineData("See [docs](https://aka.ms/aspire).", "Vea [](https://aka.ms/aspire).", "a link has no text")]
+    [InlineData("Run:\n```bash\naspire run\n```\nThen open [docs](https://aka.ms/aspire).", "Ejecuta:\n```bash\naspire run\nLuego abre [docs](https://aka.ms/aspire).", "code fences differ")]
     [RequiresTools(["git"])]
     public async Task RejectsAlteredInvariantTokens(string source, string target, string diagnostic)
     {
@@ -107,11 +109,44 @@ public sealed class CheckXlfHandbacksTests : IDisposable
 
     [Fact]
     [RequiresTools(["git"])]
+    public async Task ReportsAChangedLinkDestinationOnce()
+    {
+        var baseline = Commit();
+        Write(DashboardCatalog, Document(Unit("Mermaid", "See [Mermaid](https://aka.ms/aspire/about-mermaid).", "Bkz. [Mermaid](https://aka.ms/aspire/about-mermaid-tr)."), "pl"));
+
+        var result = await RunAsync("--base", baseline);
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.Equal(
+            $"{DashboardCatalog}:Mermaid [pl]: link targets differ from source; expected ['https://aka.ms/aspire/about-mermaid'], found ['https://aka.ms/aspire/about-mermaid-tr'].",
+            result.StandardError.Trim());
+    }
+
+    [Fact]
+    [RequiresTools(["git"])]
+    public async Task ReportsVsCodeLinkDestinationsUntilTheImportRepairsThem()
+    {
+        var baseline = Commit();
+        Write(ExtensionCatalog, Document(Unit("views.appHosts.welcome", "[Add](command:aspire-vscode.add)", "[Dodaj](polecenie:aspire-vscode.add)"), "pl", "package"));
+        Write("extension/gulpfile.js", "function restoreTranslations() {}");
+
+        var result = await RunAsync("--base", baseline);
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.Equal(
+            $"{ExtensionCatalog}:views.appHosts.welcome [pl]: link targets differ from source; expected ['command:aspire-vscode.add'], found ['polecenie:aspire-vscode.add'].",
+            result.StandardError.Trim());
+    }
+
+    [Fact]
+    [RequiresTools(["git"])]
     public async Task SkipsLinkDestinationsThatVsCodeImportRepairsButReportsOtherTokens()
     {
         var baseline = Commit();
+        Write("extension/gulpfile.js", "function restoreLinkTargets(source, translation) {}");
         Write(ExtensionCatalog, Document(
             Unit("views.appHosts.welcome", "[Add](command:aspire-vscode.add)", "[Dodaj](polecenie:aspire-vscode.add)") +
+            Unit("views.appHosts.missing", "[Add](command:aspire-vscode.add) or [Run](command:aspire-vscode.run)", "[Dodaj](command:aspire-vscode.add) lub uruchom") +
             Unit("walkthrough.docs", "[Docs](https://aka.ms/aspire) or https://aspire.dev", "[Dokumenty](https://aka.ms/aspirar) lub https://aspire.dev") +
             Unit("walkthrough.sameUrl", "[Docs](https://aka.ms/aspire) or https://aka.ms/aspire", "[Dokumenty](https://aka.ms/aspire) lub https://aka.ms/aspirar") +
             Unit("views.appHosts.loading", "Loading AppHosts...", "[Ładowanie](command:aspire-vscode.add) AppHostów...") +
@@ -125,6 +160,7 @@ public sealed class CheckXlfHandbacksTests : IDisposable
                 $"{ExtensionCatalog}:views.appHosts.errorWelcome [pl]: code spans missing from target: ['aspire init'].",
                 $"{ExtensionCatalog}:views.appHosts.errorWelcome [pl]: placeholders differ from source; expected ['0'], found [].",
                 $"{ExtensionCatalog}:views.appHosts.loading [pl]: link targets differ from source; expected [], found ['command:aspire-vscode.add'].",
+                $"{ExtensionCatalog}:views.appHosts.missing [pl]: links differ from source; expected 2 links, found ['command:aspire-vscode.add']. `yarn run localize` can't repair this and drops the translation.",
                 $"{ExtensionCatalog}:walkthrough.sameUrl [pl]: URLs missing from target: ['https://aka.ms/aspire'].",
             ],
             result.StandardError.Trim().Split('\n').Order(StringComparer.Ordinal));
@@ -151,12 +187,14 @@ public sealed class CheckXlfHandbacksTests : IDisposable
             Unit("Edited", "Run 'aspire run'.", "Ejecute 'aspire run'.") +
             Unit("Retranslated", "Start {0}.", "Inicie {0}.") +
             Unit("Reset", "Stop {0}.", "Detenga.") +
+            Unit("Removed", "Rebuild", "Recompile") +
             """<trans-unit id="Added"><source>Restart</source></trans-unit>"""));
         var baseline = Commit();
         Write(Catalog, Document(
             Unit("Edited", "Run 'aspire run'.", "Ejecuta 'aspire run'.") +
             Unit("Retranslated", "Start {0} now.", "Start {0} now.", "new") +
             Unit("Reset", "Stop {0}.", "Stop {0}.", "new") +
+            """<trans-unit id="Removed"><source>Rebuild</source></trans-unit>""" +
             Unit("Added", "Restart", "Reinicie")));
         var head = Commit();
 
@@ -166,10 +204,42 @@ public sealed class CheckXlfHandbacksTests : IDisposable
         Assert.Equal(0, withoutOption.ExitCode);
         Assert.Equal("", withoutOption.StandardError);
         Assert.Equal(1, withOption.ExitCode);
-        const string Problem = "translation changed but its English source didn't. Unless this copies a OneLoc handback (for example, a backport), OneLoc will overwrite it; fix the English source string or its translator note instead.";
+        const string Advice = "Unless this copies a OneLoc handback (for example, a backport), OneLoc will overwrite it. To get it retranslated, change the translator note, or give the string a new key with the same English.";
         Assert.Equal(
-            [$"{Catalog}:Added [es]: {Problem}", $"{Catalog}:Edited [es]: {Problem}"],
+            [
+                $"{Catalog}:Added [es]: translation changed but its English source didn't. {Advice}",
+                $"{Catalog}:Edited [es]: translation changed but its English source didn't. {Advice}",
+                $"{Catalog}:Removed [es]: translation was removed but its English source didn't change. {Advice}",
+            ],
             withOption.StandardError.Trim().Split('\n').Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
+    [RequiresTools(["git"])]
+    public async Task ChecksUnchangedTranslationsAgainWhenAHandbackMarksThemReviewed()
+    {
+        Write(Catalog, Document(
+            Unit("Returned", "[yellow]Update available[/]", "[amarillo]Actualización[/]") +
+            Unit("Pending", "[yellow]Update available[/]", "[amarillo]Actualización[/]")));
+        var translated = Commit();
+        Write(Catalog, Document(
+            Unit("Returned", "[yellow]Update available[/]", "[amarillo]Actualización[/]", "needs-review-translation") +
+            Unit("Pending", "[yellow]Update available[/]", "[amarillo]Actualización[/]", "needs-review-translation")));
+        var noteChanged = Commit();
+        Write(Catalog, Document(
+            Unit("Returned", "[yellow]Update available[/]", "[amarillo]Actualización[/]") +
+            Unit("Pending", "[yellow]Update available[/]", "[amarillo]Actualización[/]", "needs-review-translation")));
+        var handback = Commit();
+
+        var markedForReview = await RunAsync("--base", translated, "--head", noteChanged);
+        var returned = await RunAsync("--base", noteChanged, "--head", handback);
+
+        Assert.Equal(0, markedForReview.ExitCode);
+        Assert.Equal("", markedForReview.StandardError);
+        Assert.Equal(1, returned.ExitCode);
+        Assert.Equal(
+            $"{Catalog}:Returned [es]: Spectre tags differ from source; expected ['yellow', '/'], found ['/'].",
+            returned.StandardError.Trim());
     }
 
     [Fact]
@@ -326,7 +396,7 @@ public sealed class CheckXlfHandbacksTests : IDisposable
         var result = await RunAsync("--base", baseline);
 
         Assert.Equal(1, result.ExitCode);
-        Assert.Equal($"{cli}:PerformUpdates [es]: Spectre markup is invalid.", result.StandardError.Trim());
+        Assert.Equal($"{cli}:PerformUpdates [es]: Spectre markup is invalid; the CLI throws if it renders this string as markup.", result.StandardError.Trim());
     }
 
     [Fact]
