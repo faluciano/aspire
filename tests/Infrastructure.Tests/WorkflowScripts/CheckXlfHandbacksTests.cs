@@ -80,10 +80,7 @@ public sealed class CheckXlfHandbacksTests : IDisposable
     [InlineData("- Run:\n\n    ```bash\n    aspire run\n    ```", "- Ejecuta:\n\n    ```bash\n    aspire run\n```", "code blocks differ from source; expected 1, found 2")]
     [InlineData("Run:\n ```bash\naspire run\n```\nDone.", "Ejecuta:\n ```bash\naspire run\n    ```\nListo.", "a code fence isn't closed")]
     [InlineData("Run:\n```bash\nhello\n```", "Ejecuta:\n    ```bash\n    hello\n    ```", "code blocks differ from source; expected 1, found 0")]
-    [InlineData("[Docs](https://aka.ms/aspire \"Use --force\")", "[Dokumenty](https://aka.ms/aspire \"Użyj --wymuś\")", "flags")]
     [InlineData("Run:\n```bash\naspire agent init", "Ejecuta: aspire agent init", "code blocks differ from source; expected 1, found 0")]
-    [InlineData("[Add](command:aspire-vscode.add)", "[Dodaj](command:aspire-vscode.add (Dodaj))", "link targets")]
-    [InlineData("[Docs](https://aka.ms/aspire)", "[Dokumenty](https://aka.ms/aspire\n\n\"Przewodnik\")", "link targets")]
     [InlineData("Write `[docs](https://a.test)`, or open [docs](https://b.test).", "Escribe `[docs](https://b.test)` o abre [docs](https://a.test).", "link targets differ from source; expected ['https://b.test'], found ['https://a.test']")]
     [InlineData("Run:\n````bash\naspire run\n````\nDone.", "Ejecuta:\n````bash\naspire run\n```\nListo.", "a code fence isn't closed")]
     [InlineData("Run:\n```bash\naspire run\n```\nThen open [docs](https://aka.ms/aspire).", "Ejecuta:\n```bash\naspire run\nLuego abre [docs](https://aka.ms/aspire).", "a code fence isn't closed")]
@@ -189,6 +186,7 @@ public sealed class CheckXlfHandbacksTests : IDisposable
                 $"{ExtensionCatalog}:views.appHosts.nestedParen [pl]: link targets differ from source; expected ['https://example.com/a_(b)'], found ['https://example.com/a_(b)c'].",
                 $"{ExtensionCatalog}:views.appHosts.nextLine [pl]: links don't match the English, so `yarn run localize` drops this translation and VS Code shows English.",
                 $"{ExtensionCatalog}:views.appHosts.splitLabel [pl]: links don't match the English, so `yarn run localize` drops this translation and VS Code shows English.",
+                $"{ExtensionCatalog}:views.appHosts.titled [pl]: link targets differ from source; expected ['command:aspire-vscode.add'], found ['command:aspire-vscode.add \"Dodaj integrację\"'].",
                 $"{ExtensionCatalog}:views.appHosts.unclosed [pl]: link targets differ from source; expected ['command:aspire-vscode.add'], found ['command:aspire-vscode.add', 'command:aspire-vscode.remove (incomplete link)'].",
                 $"{ExtensionCatalog}:walkthrough.docs [pl]: links don't match the English, so `yarn run localize` drops this translation and VS Code shows English.",
                 $"{ExtensionCatalog}:walkthrough.sameUrl [pl]: URLs missing from target: ['https://aka.ms/aspire'].",
@@ -318,7 +316,6 @@ public sealed class CheckXlfHandbacksTests : IDisposable
             Unit("LiteralBrackets", "[[yellow]]", "[[amarillo]]") +
             Unit("Link", "[Docs](https://example.test/a_(b))", "[Dokumenty](https://example.test/a_(b))") +
             Unit("TabbedList", "10. Run:\n\n    ```\n    aspire run\n    ```\n\n    Done.", "10. Uruchom:\n\n\t```\n\taspire run\n\t```\n\n\tGotowe.") +
-            Unit("Titles", "[Add](command:x \"Add\") [Docs](https://example.test)", "[Dodaj](command:x \"Dodaj \\\"teraz\\\" (już)\") [Dokumenty](https://example.test 'Dokumenty' )") +
             Unit("EscapedProse", "[Docs](https://example.test/docs)", "\\[uwaga] [Dokumenty](https://example.test/docs)") +
             Unit("Code", "Run `aspire init` --force {0}", "{0} --force: `aspire init`") +
             Unit("Particles", "See https://aka.ms/aspire and --all.", "https://aka.ms/aspire에서 --all를 참조하세요.") +
@@ -330,7 +327,7 @@ public sealed class CheckXlfHandbacksTests : IDisposable
 
         Assert.Equal(0, result.ExitCode);
         Assert.Equal("", result.StandardError);
-        Assert.Equal("Checked 16 changed XLF source/target pairs in 1 files.", result.StandardOutput.Trim());
+        Assert.Equal("Checked 15 changed XLF source/target pairs in 1 files.", result.StandardOutput.Trim());
     }
 
     [Fact]

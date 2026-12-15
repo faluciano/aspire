@@ -547,20 +547,18 @@ static (int Count, bool Open) CodeBlocks(string text)
 static int EmptyLinkLabels(string text) =>
     LinkSpans(text).Count(link => link.Complete && text[(link.LabelStart + 1)..(link.Start - 2)].Trim().Length == 0);
 
-// A link title doesn't change where the link goes, so [Dodaj](command:x "Dodaj") matches
-// [Add](command:x). Even after VS Code's import accepts a translation, compare the rest: it only
-// checks the links it renders, so an unclosed "[Usuń](command:y" still shows as literal text.
+// Even after VS Code's import accepts a translation, compare the destinations: it only checks the
+// links it renders, so an unclosed "[Usuń](command:y" still shows as literal text. No English
+// string uses a link title, so a title a translation adds is reported as part of the destination.
 static IEnumerable<string> LinkTargets(string text) =>
-    LinkSpans(text).Select(link => link.Complete ? Tokens.LinkTitle.Replace(text[link.Start..link.End], "") : text[link.Start..link.End] + Tokens.IncompleteLink);
+    LinkSpans(text).Select(link => link.Complete ? text[link.Start..link.End] : text[link.Start..link.End] + Tokens.IncompleteLink);
 
 static string WithoutLinkTargets(string text)
 {
     var result = new StringBuilder(text);
     foreach (var link in LinkSpans(text).Reverse())
     {
-        // Keep a title's text, which can contain commands or flags: [Docs](https://x "Use --force").
-        var title = link.Complete ? Tokens.LinkTitle.Match(text, link.Start, link.End - link.Start) : Match.Empty;
-        result.Remove(link.Start, (title.Success ? title.Index : link.End) - link.Start);
+        result.Remove(link.Start, link.End - link.Start);
     }
 
     return result.ToString();
@@ -604,11 +602,6 @@ static IEnumerable<(int LabelStart, int Start, int End, bool Complete)> LinkSpan
             {
                 end++;
             }
-            else if (depth == 1 && text[end] is '"' or '\'' && text[end - 1] is ' ' or '\t' or '\n' && ClosingQuote(text, end) is var close and > 0)
-            {
-                // Skip a quoted title, which can contain ')': [Dodaj](command:x "Dodaj (teraz)").
-                end = close;
-            }
             else if (text[end] == '(')
             {
                 depth++;
@@ -627,23 +620,6 @@ static IEnumerable<(int LabelStart, int Start, int End, bool Complete)> LinkSpan
     }
 
     return links;
-}
-
-static int ClosingQuote(string text, int open)
-{
-    for (var i = open + 1; i < text.Length; i++)
-    {
-        if (text[i] == '\\')
-        {
-            i++;
-        }
-        else if (text[i] == text[open])
-        {
-            return i;
-        }
-    }
-
-    return -1;
 }
 
 static string[] Fields(string text) => text.Split('\0', StringSplitOptions.RemoveEmptyEntries);
@@ -815,12 +791,6 @@ static class Tokens
     ];
 
     public const string IncompleteLink = " (incomplete link)";
-
-    // A quoted Markdown link title after the destination: [Dodaj](command:x "Dodaj") or 'Dodaj'.
-    // It's separated by spaces, tabs and at most one line ending, never a blank line or other
-    // Unicode whitespace. https://spec.commonmark.org/0.31.2/#link-title
-    // Parenthesized titles aren't stripped: VS Code walkthroughs don't render them as links.
-    public static readonly Regex LinkTitle = new(@"(?:[ \t]+\n?|\n)[ \t]*(?:""(?:[^""\\]|\\.)*""|'(?:[^'\\]|\\.)*')[ \t\n]*$");
 
     public static readonly Regex Brackets = new(@"\[\[|\]\]|\[(?<tag>[^\[\]\r\n]*)\]");
 }
