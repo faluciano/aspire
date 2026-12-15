@@ -76,10 +76,13 @@ public sealed class CheckXlfHandbacksTests : IDisposable
     [InlineData("See [docs](https://aka.ms/aspire).", "Vea [](https://aka.ms/aspire).", "a link has no text")]
     [InlineData("```bash\naspire run\n```\nThen:\n```bash\naspire stop\n```", "```bash\naspire run\n```fin\nLuego:\n```bash\naspire stop\n```", "code blocks differ from source; expected 2, found 1")]
     [InlineData("Run:\n```bash\naspire run\n```\nDone.", "Ejecuta:\n```bash\naspire run\n    ```\nListo.", "a code fence isn't closed")]
-    [InlineData("- Run:\n\n    ```bash\n    aspire run\n    ```\n\n  Finished.", "- Ejecuta:\n\n    ```bash\n    aspire run\n\n  Listo.", "code fences differ")]
+    [InlineData("- Run:\n\n    ```bash\n    aspire run\n    ```\n\n  Finished.", "- Ejecuta:\n\n    ```bash\n    aspire run\n\n  Listo.", "a code fence isn't closed")]
+    [InlineData("- Run:\n\n    ```bash\n    aspire run\n    ```", "- Ejecuta:\n\n    ```bash\n    aspire run\n```", "code blocks differ from source; expected 1, found 2")]
+    [InlineData("Run:\n ```bash\naspire run\n```\nDone.", "Ejecuta:\n ```bash\naspire run\n    ```\nListo.", "a code fence isn't closed")]
+    [InlineData("Run:\n```bash\nhello\n```", "Ejecuta:\n    ```bash\n    hello\n    ```", "code blocks differ from source; expected 1, found 0")]
     [InlineData("Write `[docs](https://a.test)`, or open [docs](https://b.test).", "Escribe `[docs](https://b.test)` o abre [docs](https://a.test).", "link targets differ from source; expected ['https://b.test'], found ['https://a.test']")]
     [InlineData("Run:\n````bash\naspire run\n````\nDone.", "Ejecuta:\n````bash\naspire run\n```\nListo.", "a code fence isn't closed")]
-    [InlineData("Run:\n```bash\naspire run\n```\nThen open [docs](https://aka.ms/aspire).", "Ejecuta:\n```bash\naspire run\nLuego abre [docs](https://aka.ms/aspire).", "code fences differ")]
+    [InlineData("Run:\n```bash\naspire run\n```\nThen open [docs](https://aka.ms/aspire).", "Ejecuta:\n```bash\naspire run\nLuego abre [docs](https://aka.ms/aspire).", "a code fence isn't closed")]
     [RequiresTools(["git"])]
     public async Task RejectsAlteredInvariantTokens(string source, string target, string diagnostic)
     {
@@ -310,6 +313,8 @@ public sealed class CheckXlfHandbacksTests : IDisposable
             Unit("Labels", "[Refresh](command:aspire-vscode.refresh) [redacted]", "[Odśwież](command:aspire-vscode.refresh) [ocenzurowano]") +
             Unit("LiteralBrackets", "[[yellow]]", "[[amarillo]]") +
             Unit("Link", "[Docs](https://example.test/a_(b))", "[Dokumenty](https://example.test/a_(b))") +
+            Unit("TabbedList", "10. Run:\n\n    ```\n    aspire run\n    ```\n\n    Done.", "10. Uruchom:\n\n\t```\n\taspire run\n\t```\n\n\tGotowe.") +
+            Unit("Titles", "[Add](command:x \"Add\") [Docs](https://example.test)", "[Dodaj](command:x \"Dodaj \\\"teraz\\\" (już)\") [Dokumenty](https://example.test 'Dokumenty')") +
             Unit("EscapedProse", "[Docs](https://example.test/docs)", "\\[uwaga] [Dokumenty](https://example.test/docs)") +
             Unit("Code", "Run `aspire init` --force {0}", "{0} --force: `aspire init`") +
             Unit("Particles", "See https://aka.ms/aspire and --all.", "https://aka.ms/aspire에서 --all를 참조하세요.") +
@@ -321,7 +326,7 @@ public sealed class CheckXlfHandbacksTests : IDisposable
 
         Assert.Equal(0, result.ExitCode);
         Assert.Equal("", result.StandardError);
-        Assert.Equal("Checked 14 changed XLF source/target pairs in 1 files.", result.StandardOutput.Trim());
+        Assert.Equal("Checked 16 changed XLF source/target pairs in 1 files.", result.StandardOutput.Trim());
     }
 
     [Fact]

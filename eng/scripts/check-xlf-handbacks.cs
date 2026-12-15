@@ -17,6 +17,7 @@
 // check can't run. PR CI reports findings without failing because the fix belongs in the English
 // source strings, not in the OneLoc handback.
 
+#:package Markdig
 #:package Spectre.Console
 
 using System.Diagnostics;
@@ -25,6 +26,8 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
+using Markdig;
+using Markdig.Syntax;
 using Spectre.Console;
 
 string? baseArgument = null;
@@ -265,15 +268,11 @@ static IEnumerable<string> Validate(Entry entry)
     // drops the translation (users see English) when it can't. Keep checking the other tokens of a
     // dropped translation, since the next handback will have the same problems.
     var linksDropped = false;
-    var linksVerified = false;
     if (entry.RepairsLinkTargets)
     {
         if (VsCodeImport.RestoreLinkTargets(entry.Source, translation) is { } restored)
         {
             translation = restored;
-            // The import already compared the links VS Code renders, which allows things such as an
-            // added link title ([Dodaj](command:x "Dodaj")) that the Markdown comparison below doesn't.
-            linksVerified = VsCodeImport.HasLinks(entry.Source);
         }
         else
         {
@@ -313,14 +312,6 @@ static IEnumerable<string> Validate(Entry entry)
 
     var sourceLinks = LinkTargets(entry.Source).Order(StringComparer.Ordinal).ToArray();
     var targetLinks = LinkTargets(translation).Order(StringComparer.Ordinal).ToArray();
-    // A verified import only vouches for the links VS Code renders, so still compare the rest:
-    // an unclosed "[Usuń](command:y" shows as literal text, and VS Code's regex stops at the first
-    // ')' in "https://example.com/a_(b)c". Only an added title ("Dodaj") is allowed.
-    if (linksVerified)
-    {
-        targetLinks = targetLinks.Select(link => link.EndsWith(Tokens.IncompleteLink, StringComparison.Ordinal) ? link : Tokens.LinkTitle.Replace(link, "")).Order(StringComparer.Ordinal).ToArray();
-    }
-
     if (!linksDropped && !sourceLinks.SequenceEqual(targetLinks, StringComparer.Ordinal))
     {
         yield return $"link targets differ from source; expected {Describe(sourceLinks)}, found {Describe(targetLinks)}.";
@@ -334,17 +325,11 @@ static IEnumerable<string> Validate(Entry entry)
 
     // Losing a ``` fence turns the rest of a Markdown message into code, or code into prose,
     // even when every token inside survives.
-    var sourceFences = Tokens.Fence.Count(entry.Source);
-    var targetFences = Tokens.Fence.Count(translation);
-    if (sourceFences != targetFences)
+    if (CodeBlocks(entry.Source) is { Open: false } sourceBlocks && CodeBlocks(translation) is var targetBlocks && targetBlocks != sourceBlocks)
     {
-        yield return $"code fences differ from source; expected {sourceFences}, found {targetFences}.";
-    }
-    else if (CodeBlocks(entry.Source) is { Open: false } sourceBlocks && CodeBlocks(translation) is var targetBlocks && targetBlocks != sourceBlocks)
-    {
-        yield return targetBlocks.Open
-            ? "a code fence isn't closed."
-            : $"code blocks differ from source; expected {sourceBlocks.Count}, found {targetBlocks.Count}.";
+        yield return targetBlocks.Count != sourceBlocks.Count
+            ? $"code blocks differ from source; expected {sourceBlocks.Count}, found {targetBlocks.Count}."
+            : "a code fence isn't closed.";
     }
 
     var sourceTags = SpectreTags(entry.Source);
@@ -540,42 +525,29 @@ static bool Escaped(string text, int index)
     return backslashes % 2 == 1;
 }
 
-// A closing fence has at least as many backticks as its opening fence and nothing after them,
-// so "````" isn't closed by "```". https://spec.commonmark.org/0.31.2/#fenced-code-blocks
-// Counting fence lines isn't enough: "```fin" can't close a block, so two blocks with the prose
-// between them become one. Count the blocks that close, and whether one is left open.
-// A closing fence may be indented up to 3 spaces relative to its container. Messages don't
-// carry the container, so measure from the opening fence: in "- Run:\n\n    ```bash" the
-// list item's fence is indented 4 spaces and its closer may be indented 4 to 7.
+// Whether a line is a fence depends on its Markdown container (list items, block quotes, tabs,
+// indented code), and a closer needs at least as many backticks and no info string, so "```fin"
+// doesn't close a block. Let a CommonMark parser decide instead of approximating those rules.
+// https://spec.commonmark.org/0.31.2/#fenced-code-blocks
 static (int Count, bool Open) CodeBlocks(string text)
 {
-    var open = 0;
-    var openIndent = 0;
-    var count = 0;
-    foreach (Match fence in Tokens.Fence.Matches(text))
+    if (!text.Contains("```", StringComparison.Ordinal) && !text.Contains("~~~", StringComparison.Ordinal))
     {
-        var length = fence.Groups["run"].Length;
-        var indent = fence.Groups["indent"].Length;
-        if (open == 0)
-        {
-            open = length;
-            openIndent = indent;
-        }
-        else if (length >= open && indent <= openIndent + 3 && fence.Groups["info"].Value.Trim().Length == 0)
-        {
-            open = 0;
-            count++;
-        }
+        return (0, false);
     }
 
-    return (count, open != 0);
+    var blocks = Markdown.Parse(text).Descendants<FencedCodeBlock>().ToArray();
+    return (blocks.Length, blocks.Any(block => block.ClosingFencedCharCount == 0));
 }
 
 static int EmptyLinkLabels(string text) =>
     LinkSpans(text).Count(link => link.Complete && text[(link.LabelStart + 1)..(link.Start - 2)].Trim().Length == 0);
 
+// A link title doesn't change where the link goes, so [Dodaj](command:x "Dodaj") matches
+// [Add](command:x). Even after VS Code's import accepts a translation, compare the rest: it only
+// checks the links it renders, so an unclosed "[Usuń](command:y" still shows as literal text.
 static IEnumerable<string> LinkTargets(string text) =>
-    LinkSpans(text).Select(link => link.Complete ? text[link.Start..link.End] : text[link.Start..link.End] + Tokens.IncompleteLink);
+    LinkSpans(text).Select(link => link.Complete ? Tokens.LinkTitle.Replace(text[link.Start..link.End], "") : text[link.Start..link.End] + Tokens.IncompleteLink);
 
 static string WithoutLinkTargets(string text)
 {
@@ -626,6 +598,11 @@ static IEnumerable<(int LabelStart, int Start, int End, bool Complete)> LinkSpan
             {
                 end++;
             }
+            else if (depth == 1 && text[end] is '"' or '\'' && text[end - 1] is ' ' or '\t' or '\n' && ClosingQuote(text, end) is var close and > 0)
+            {
+                // Skip a quoted title, which can contain ')': [Dodaj](command:x "Dodaj (teraz)").
+                end = close;
+            }
             else if (text[end] == '(')
             {
                 depth++;
@@ -644,6 +621,23 @@ static IEnumerable<(int LabelStart, int Start, int End, bool Complete)> LinkSpan
     }
 
     return links;
+}
+
+static int ClosingQuote(string text, int open)
+{
+    for (var i = open + 1; i < text.Length; i++)
+    {
+        if (text[i] == '\\')
+        {
+            i++;
+        }
+        else if (text[i] == text[open])
+        {
+            return i;
+        }
+    }
+
+    return -1;
 }
 
 static string[] Fields(string text) => text.Split('\0', StringSplitOptions.RemoveEmptyEntries);
@@ -715,8 +709,6 @@ static class VsCodeImport
     // Repair candidates also accept full-width brackets and whitespace before '(', for example
     // "[Dodaj] (polecenie:aspire-vscode.add)" or "［追加］（command：aspire-vscode.add）".
     private static readonly Regex s_candidate = new(@"[\[［]((?:[^\[\]［］\n]|［[^\[\]［］\n]*］)*?)[\]］]" + Space + @"*[(（]([^()（）\[\]\n]*)[)）]");
-
-    public static bool HasLinks(string source) => Rendered(source).Length > 0;
 
     public static string? RestoreLinkTargets(string source, string translation)
     {
@@ -816,15 +808,12 @@ static class Tokens
         ("commands", new("""(?<q>['"])(?<token>(?:aspire|dotnet|npm|npx|docker|podman|az|git|wslc)\s+(?:(?!\k<q>)[^\r\n])+)\k<q>"""), @"(?<![\w-])", @"(?![\w-])"),
     ];
 
-    // An opening or closing ``` (or longer) fence line in Markdown, for example "```bash" or "````".
-    // A fence can be indented by up to three spaces; with four it's indented code, not a fence.
     public const string IncompleteLink = " (incomplete link)";
 
     // A Markdown link title after the destination: [Dodaj](command:x "Dodaj"), 'Dodaj' or (Dodaj).
     // https://spec.commonmark.org/0.31.2/#link-title
-    public static readonly Regex LinkTitle = new(@"\s+(?:""[^""]*""|'[^']*'|\([^()]*\))$");
-
-    public static readonly Regex Fence = new(@"^(?<indent> *)(?<run>```+)(?<info>[^\r\n]*)", RegexOptions.Multiline);
+    // Titles are separated by spaces, tabs or one line ending, not other Unicode whitespace.
+    public static readonly Regex LinkTitle = new(@"[ \t\n]+(?:""(?:[^""\\]|\\.)*""|'(?:[^'\\]|\\.)*'|\((?:[^()\\]|\\.)*\))$");
 
     public static readonly Regex Brackets = new(@"\[\[|\]\]|\[(?<tag>[^\[\]\r\n]*)\]");
 }
