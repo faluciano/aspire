@@ -108,6 +108,10 @@ try
         {
             current = Read(path, headCommit is null ? File.ReadAllBytes(Path.Combine(workspace, path)) : GitBytes(workspace, "show", $"{headCommit}:{path}"), importRepairsLinks);
             previous = oldPath is null ? [] : Read(oldPath, GitBytes(workspace, "show", $"{baseCommit}:{oldPath}"), importRepairsLinks);
+            if (oldPath is not null && oldPath != path)
+            {
+                previous = Renamed(previous, current);
+            }
         }
         catch (CheckException error)
         {
@@ -162,6 +166,21 @@ catch (Exception error) when (error is CheckException or XmlException or IOExcep
 {
     Console.Error.WriteLine($"XLF handback check could not run: {error.Message}");
     return 2;
+}
+
+// Renaming a RESX file renames its XLF catalogs and changes <file original>, for example
+// "../InitStrings.resx" to "../InitCommandStrings.resx". Pair a single-section catalog with its
+// renamed section so its units still compare against their previous translations.
+static Dictionary<string, Entry> Renamed(Dictionary<string, Entry> previous, Dictionary<string, Entry> current)
+{
+    var oldOriginals = previous.Keys.Select(key => key[..key.IndexOf('\0')]).Distinct(StringComparer.Ordinal).ToArray();
+    var newOriginals = current.Keys.Select(key => key[..key.IndexOf('\0')]).Distinct(StringComparer.Ordinal).ToArray();
+    if (oldOriginals.Length != 1 || newOriginals.Length != 1 || oldOriginals[0] == newOriginals[0])
+    {
+        return previous;
+    }
+
+    return previous.ToDictionary(pair => newOriginals[0] + pair.Key[oldOriginals[0].Length..], pair => pair.Value, StringComparer.Ordinal);
 }
 
 static Dictionary<string, Entry> Read(string path, byte[] xml, bool importRepairsLinks)
@@ -234,6 +253,23 @@ static IEnumerable<string> Validate(Entry entry)
     // Units without a <target> are never validated; Read keeps them only for --report-hand-edits.
     var translation = entry.Target ?? throw new InvalidOperationException($"{entry.Id} has no target.");
 
+    // Validate what VS Code shows: the import restores manifest link destinations from English, or
+    // drops the translation (users see English) when it can't. Keep checking the other tokens of a
+    // dropped translation, since the next handback will have the same problems.
+    var linksDropped = false;
+    if (entry.RepairsLinkTargets)
+    {
+        if (VsCodeImport.RestoreLinkTargets(entry.Source, translation) is { } restored)
+        {
+            translation = restored;
+        }
+        else
+        {
+            linksDropped = true;
+            yield return "links don't match the English, so `yarn run localize` drops this translation and VS Code shows English.";
+        }
+    }
+
     if (entry.SourceInline != entry.TargetInline)
     {
         yield return "inline XLIFF markup differs from source.";
@@ -265,24 +301,13 @@ static IEnumerable<string> Validate(Entry entry)
 
     var sourceLinks = LinkTargets(entry.Source).Order(StringComparer.Ordinal).ToArray();
     var targetLinks = LinkTargets(translation).Order(StringComparer.Ordinal).ToArray();
-    // The VS Code import only repairs messages whose English has links; it leaves link-free messages alone.
-    // It can only restore destinations of links that are still there, and it drops the translation
-    // (so users see English) when the links don't line up, so still report missing or broken links.
-    var linksRepaired = entry.RepairsLinkTargets && sourceLinks.Length > 0;
-    if (linksRepaired)
-    {
-        if (targetLinks.Length != sourceLinks.Length || targetLinks.Any(link => link.EndsWith(" (incomplete link)", StringComparison.Ordinal)))
-        {
-            yield return $"links differ from source; expected {sourceLinks.Length} links, found {Describe(targetLinks)}. `yarn run localize` can't repair this and drops the translation.";
-        }
-    }
-    else if (!sourceLinks.SequenceEqual(targetLinks, StringComparer.Ordinal))
+    if (!linksDropped && !sourceLinks.SequenceEqual(targetLinks, StringComparer.Ordinal))
     {
         yield return $"link targets differ from source; expected {Describe(sourceLinks)}, found {Describe(targetLinks)}.";
     }
 
     // [](url) renders as a link with nothing to click.
-    if (EmptyLinkLabels(translation) > EmptyLinkLabels(entry.Source))
+    if (!linksDropped && EmptyLinkLabels(translation) > EmptyLinkLabels(entry.Source))
     {
         yield return "a link has no text.";
     }
@@ -294,6 +319,10 @@ static IEnumerable<string> Validate(Entry entry)
     if (sourceFences != targetFences)
     {
         yield return $"code fences differ from source; expected {sourceFences}, found {targetFences}.";
+    }
+    else if (FencesClosed(entry.Source) && !FencesClosed(translation))
+    {
+        yield return "a code fence isn't closed.";
     }
 
     var sourceTags = SpectreTags(entry.Source);
@@ -489,6 +518,27 @@ static bool Escaped(string text, int index)
     return backslashes % 2 == 1;
 }
 
+// A closing fence has at least as many backticks as its opening fence and nothing after them,
+// so "````" isn't closed by "```". https://spec.commonmark.org/0.31.2/#fenced-code-blocks
+static bool FencesClosed(string text)
+{
+    var open = 0;
+    foreach (Match fence in Tokens.Fence.Matches(text))
+    {
+        var length = fence.Groups["run"].Length;
+        if (open == 0)
+        {
+            open = length;
+        }
+        else if (length >= open && fence.Groups["info"].Value.Trim().Length == 0)
+        {
+            open = 0;
+        }
+    }
+
+    return open == 0;
+}
+
 static int EmptyLinkLabels(string text) =>
     LinkSpans(text).Count(link => link.Complete && text[(link.LabelStart + 1)..(link.Start - 2)].Trim().Length == 0);
 
@@ -512,11 +562,13 @@ static IEnumerable<(int LabelStart, int Start, int End, bool Complete)> LinkSpan
     // parentheses in URLs and backslash-escaped parentheses. Keep the destination verbatim.
     // Markdown treats "\[" and "\]" as literal text, and a stray "]" can't close a later
     // "[", so track unescaped openers and ignore a "]" with no opener.
+    // Link-shaped text inside a code span, such as `[docs](https://example.test)`, is literal.
+    var code = Tokens.Verbatim[0].Pattern.Matches(text).Select(match => (match.Index, End: match.Index + match.Length)).ToArray();
     var openers = new Stack<int>();
     var links = new List<(int LabelStart, int Start, int End, bool Complete)>();
     for (var i = 0; i < text.Length; i++)
     {
-        if (Escaped(text, i) || (text[i] != '[' && text[i] != ']'))
+        if (Escaped(text, i) || (text[i] != '[' && text[i] != ']') || code.Any(span => i >= span.Index && i < span.End))
         {
             continue;
         }
@@ -615,6 +667,69 @@ static string Git(string workspace, params string[] arguments)
     }
 }
 
+// Mirrors restoreLinkTargets in extension/gulpfile.js, which `yarn run localize` runs on the VS Code
+// manifest strings. Keep the two in sync; the checker only uses this when that function exists.
+static class VsCodeImport
+{
+    // VS Code's parseLinkedText regex (src/vs/base/common/linkedText.ts), applied per line.
+    private static readonly Regex s_rendered = new("""\[([^\]]+)\]\(((?:https?://|command:|file:)[^\)\s]+)(?: (["'])(.+?)(\3))?\)""", RegexOptions.IgnoreCase);
+
+    // Repair candidates also accept full-width brackets and whitespace before '(', for example
+    // "[Dodaj] (polecenie:aspire-vscode.add)" or "［追加］（command：aspire-vscode.add）".
+    private static readonly Regex s_candidate = new(@"[\[［]((?:[^\[\]［］\n]|［[^\[\]［］\n]*］)*?)[\]］]\s*[(（]([^()（）\[\]\n]*)[)）]");
+
+    public static string? RestoreLinkTargets(string source, string translation)
+    {
+        var targets = Rendered(source);
+        if (targets.Length == 0)
+        {
+            return translation;
+        }
+
+        var remaining = targets.ToList();
+        var duplicate = false;
+        var restored = s_candidate.Replace(translation, match =>
+        {
+            var candidate = match.Groups[2].Value;
+            var index = remaining.FindIndex(target => Matches(candidate, target));
+            if (index < 0)
+            {
+                duplicate |= targets.Any(target => Matches(candidate, target));
+                return match.Value;
+            }
+
+            var target = remaining[index];
+            remaining.RemoveAt(index);
+            return $"[{match.Groups[1].Value}]({target})";
+        });
+
+        return !duplicate && Rendered(restored).SequenceEqual(targets, StringComparer.Ordinal) ? restored : null;
+    }
+
+    // A label that is only whitespace still renders a blank button, so it never matches an English target.
+    private static string[] Rendered(string text) =>
+        text.Split('\n')
+            .SelectMany(line => s_rendered.Matches(line))
+            .Select(match => match.Groups[1].Value.Trim().Length == 0 ? $"blank:{match.Groups[2].Value}" : match.Groups[2].Value)
+            .Order(StringComparer.Ordinal)
+            .ToArray();
+
+    private static bool Matches(string candidate, string target)
+    {
+        var normalized = Regex.Replace(candidate, @"[\s：]", match => match.Value == "：" ? ":" : "");
+        if (normalized == target)
+        {
+            return true;
+        }
+
+        // A translated or reformatted scheme ("polecenie:", "command\u00a0:", "command：") followed
+        // by the exact command ID.
+        return target.StartsWith("command:", StringComparison.Ordinal)
+            && Regex.IsMatch(candidate, @"^\s*[\p{L}\p{M}-]+\s*[:：]")
+            && normalized[(normalized.IndexOf(':') + 1)..] == target["command:".Length..];
+    }
+}
+
 static class Tokens
 {
     // These XLIFF 1.2 inline elements hold native code (e.g. <ph id="1">%s</ph>) that must not change;
@@ -655,8 +770,8 @@ static class Tokens
         ("commands", new("""(?<q>['"])(?<token>(?:aspire|dotnet|npm|npx|docker|podman|az|git|wslc)\s+(?:(?!\k<q>)[^\r\n])+)\k<q>"""), @"(?<![\w-])", @"(?![\w-])"),
     ];
 
-    // An opening or closing ``` (or longer) fence line in Markdown.
-    public static readonly Regex Fence = new(@"^[ \t]*```", RegexOptions.Multiline);
+    // An opening or closing ``` (or longer) fence line in Markdown, for example "```bash" or "````".
+    public static readonly Regex Fence = new(@"^[ \t]*(?<run>```+)(?<info>[^\r\n]*)", RegexOptions.Multiline);
 
     public static readonly Regex Brackets = new(@"\[\[|\]\]|\[(?<tag>[^\[\]\r\n]*)\]");
 }

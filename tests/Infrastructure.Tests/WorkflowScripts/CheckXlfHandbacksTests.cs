@@ -74,6 +74,8 @@ public sealed class CheckXlfHandbacksTests : IDisposable
     [InlineData("Use <b><i>text</i></b>", "Usa <b>texto</b>", "markup tags")]
     [InlineData("[bold][yellow]text[/yellow][/bold]", "[bold][yellow]texto[/bold][/yellow]", "incorrectly nested")]
     [InlineData("See [docs](https://aka.ms/aspire).", "Vea [](https://aka.ms/aspire).", "a link has no text")]
+    [InlineData("Write `[docs](https://a.test)`, or open [docs](https://b.test).", "Escribe `[docs](https://b.test)` o abre [docs](https://a.test).", "code spans")]
+    [InlineData("Run:\n````bash\naspire run\n````\nDone.", "Ejecuta:\n````bash\naspire run\n```\nListo.", "a code fence isn't closed")]
     [InlineData("Run:\n```bash\naspire run\n```\nThen open [docs](https://aka.ms/aspire).", "Ejecuta:\n```bash\naspire run\nLuego abre [docs](https://aka.ms/aspire).", "code fences differ")]
     [RequiresTools(["git"])]
     public async Task RejectsAlteredInvariantTokens(string source, string target, string diagnostic)
@@ -147,6 +149,8 @@ public sealed class CheckXlfHandbacksTests : IDisposable
         Write(ExtensionCatalog, Document(
             Unit("views.appHosts.welcome", "[Add](command:aspire-vscode.add)", "[Dodaj](polecenie:aspire-vscode.add)") +
             Unit("views.appHosts.missing", "[Add](command:aspire-vscode.add) or [Run](command:aspire-vscode.run)", "[Dodaj](command:aspire-vscode.add) lub uruchom") +
+            Unit("views.appHosts.spaced", "[Add](command:aspire-vscode.add)", "[Dodaj] (polecenie : aspire-vscode.add)") +
+            Unit("views.appHosts.fullWidth", "[Add](command:aspire-vscode.add)", "［追加］（command：aspire-vscode.add）") +
             Unit("walkthrough.docs", "[Docs](https://aka.ms/aspire) or https://aspire.dev", "[Dokumenty](https://aka.ms/aspirar) lub https://aspire.dev") +
             Unit("walkthrough.sameUrl", "[Docs](https://aka.ms/aspire) or https://aka.ms/aspire", "[Dokumenty](https://aka.ms/aspire) lub https://aka.ms/aspirar") +
             Unit("views.appHosts.loading", "Loading AppHosts...", "[Ładowanie](command:aspire-vscode.add) AppHostów...") +
@@ -160,7 +164,8 @@ public sealed class CheckXlfHandbacksTests : IDisposable
                 $"{ExtensionCatalog}:views.appHosts.errorWelcome [pl]: code spans missing from target: ['aspire init'].",
                 $"{ExtensionCatalog}:views.appHosts.errorWelcome [pl]: placeholders differ from source; expected ['0'], found [].",
                 $"{ExtensionCatalog}:views.appHosts.loading [pl]: link targets differ from source; expected [], found ['command:aspire-vscode.add'].",
-                $"{ExtensionCatalog}:views.appHosts.missing [pl]: links differ from source; expected 2 links, found ['command:aspire-vscode.add']. `yarn run localize` can't repair this and drops the translation.",
+                $"{ExtensionCatalog}:views.appHosts.missing [pl]: links don't match the English, so `yarn run localize` drops this translation and VS Code shows English.",
+                $"{ExtensionCatalog}:walkthrough.docs [pl]: links don't match the English, so `yarn run localize` drops this translation and VS Code shows English.",
                 $"{ExtensionCatalog}:walkthrough.sameUrl [pl]: URLs missing from target: ['https://aka.ms/aspire'].",
             ],
             result.StandardError.Trim().Split('\n').Order(StringComparer.Ordinal));
@@ -350,6 +355,28 @@ public sealed class CheckXlfHandbacksTests : IDisposable
         Assert.Equal("Checked 0 changed XLF source/target pairs in 1 files.", renamedResult.StandardOutput.Trim());
         Assert.Equal(0, deletedResult.ExitCode);
         Assert.Equal("Checked 0 changed XLF source/target pairs in 0 files.", deletedResult.StandardOutput.Trim());
+    }
+
+    [Fact]
+    [RequiresTools(["git"])]
+    public async Task RenamedResourceSectionsKeepTheirPreviousTranslations()
+    {
+        // Enough unchanged lines that Git detects the rename; it compares files line by line.
+        var unchanged = string.Concat(Enumerable.Range(0, 20).Select(i => $"\n{Unit($"Unchanged{i}", $"Message number {i}", $"Mensaje número {i}")}")) + "\n";
+        Write(Catalog, Document(unchanged +
+            Unit("Existing", "[yellow]Text[/]", "[amarillo]Texto[/]") +
+            Unit("Removed", "Rebuild", "Recompile")));
+        var baseline = Commit();
+        Git("rm", "--quiet", Catalog);
+        Write(Catalog.Replace("Messages", "Renamed", StringComparison.Ordinal), Document(unchanged +
+            Unit("Existing", "[yellow]Text[/]", "[amarillo]Texto[/]") +
+            """<trans-unit id="Removed"><source>Rebuild</source></trans-unit>""", original: "Renamed"));
+
+        var result = await RunAsync("--base", baseline, "--head", Commit(), "--report-hand-edits");
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.Equal("Checked 0 changed XLF source/target pairs in 1 files.", result.StandardOutput.Trim());
+        Assert.StartsWith($"{Catalog.Replace("Messages", "Renamed", StringComparison.Ordinal)}:Removed [es]: translation was removed", result.StandardError.Trim());
     }
 
     [Theory]
