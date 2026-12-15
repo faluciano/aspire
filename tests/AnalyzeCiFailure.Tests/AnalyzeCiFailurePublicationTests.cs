@@ -258,15 +258,44 @@ public sealed partial class AnalyzeCiFailurePublicationTests(ITestOutputHelper o
         const string commentLookup = "GET /repos/microsoft/aspire/issues/42/comments?per_page=100";
         const string rerun = "POST /repos/microsoft/aspire/actions/runs/123/rerun-failed-jobs";
         const string createComment = "POST /repos/microsoft/aspire/issues/42/comments";
+        const string checkRun = "POST /repos/microsoft/aspire/check-runs";
         string[] expected = scenario switch
         {
             "shadow" => [],
-            "closed" => [lookups[0]],
-            "retry" => [.. lookups, rerun, commentLookup, createComment],
-            "existing" => [.. lookups, rerun, commentLookup, "PATCH /repos/microsoft/aspire/issues/comments/99"],
-            _ => [.. lookups, commentLookup, createComment],
+            "closed" => [lookups[0], checkRun],
+            "retry" => [.. lookups, rerun, commentLookup, createComment, checkRun],
+            "existing" => [.. lookups, rerun, commentLookup, "PATCH /repos/microsoft/aspire/issues/comments/99", checkRun],
+            _ => [.. lookups, commentLookup, createComment, checkRun],
         };
         Assert.Equal(expected, calls);
+        if (scenario != "shadow")
+        {
+            var output = GetCheckRun()["output"]!;
+            Assert.Equal(
+                scenario switch
+                {
+                    "closed" => "flaky-test: skipped retry and comment: PR #42 is closed or locked",
+                    "code-issue" => "code-issue: posted the final report without retrying: The failure is caused by changes in this pull request, so retrying will not fix it.",
+                    _ => "flaky-test: retried failed jobs (retry 1 of 2)",
+                },
+                output["title"]!.GetValue<string>());
+            if (scenario == "retry")
+            {
+                Assert.Equal(
+                    """
+                    - Verdict: `flaky-test`
+                    - Attempt: 1
+                    - Decision: retried failed jobs (retry 1 of 2)
+                    - PR comment: https://github.com/microsoft/aspire/pull/42#issuecomment-123
+
+                    Analyzed run: https://github.com/microsoft/aspire/actions/runs/123 (attempt 1)
+
+                    Analysis run: https://github.com/microsoft/aspire/actions/runs/456
+
+                    """.ReplaceLineEndings("\n"),
+                    output["summary"]!.GetValue<string>());
+            }
+        }
         var comment = scenario switch
         {
             "existing" => Assert.Single(PublicationMutations, request => request["method"]!.GetValue<string>() == "PATCH")["body"]!["body"]!.GetValue<string>(),
@@ -313,20 +342,32 @@ public sealed partial class AnalyzeCiFailurePublicationTests(ITestOutputHelper o
                     "GET /repos/microsoft/aspire/actions/runs/123",
                     "GET /repos/microsoft/aspire/git/ref/heads/main",
                     "POST /repos/microsoft/aspire/actions/runs/123/rerun-failed-jobs",
+                    "POST /repos/microsoft/aspire/check-runs",
                 ],
                 calls);
         }
         else
         {
-            Assert.Equal(["POST /repos/microsoft/aspire/issues"], calls.Where(call => !call.StartsWith("GET ", StringComparison.Ordinal)));
+            Assert.Equal(
+                ["POST /repos/microsoft/aspire/issues", "POST /repos/microsoft/aspire/check-runs"],
+                calls.Where(call => !call.StartsWith("GET ", StringComparison.Ordinal)));
         }
+        var decision = retried
+            ? $"- Decision: retried failed jobs (retry {attempt} of 2)\n- Causes: not recorded until the run is no longer retried\n"
+            : "- Decision: not retried: The failed jobs were already retried automatically 2 times.\n- Causes: recorded in history and cause issues\n";
         var summary = await File.ReadAllTextAsync(Path.Combine(_workspace.Path, "step-summary"));
-        Assert.Contains(
-            retried
-                ? $"- Decision: retried failed jobs (retry {attempt} of 2)\n- Causes: not recorded until the run is no longer retried\n"
-                : "- Causes: recorded in history and cause issues\n",
-            summary,
-            StringComparison.Ordinal);
+        Assert.Contains(decision, summary, StringComparison.Ordinal);
+        var checkRun = GetCheckRun();
+        Assert.Equal("CI failure analysis", checkRun["name"]!.GetValue<string>());
+        Assert.Equal("main-head", checkRun["head_sha"]!.GetValue<string>());
+        Assert.Equal("completed", checkRun["status"]!.GetValue<string>());
+        Assert.Equal("neutral", checkRun["conclusion"]!.GetValue<string>());
+        Assert.Equal("https://github.com/microsoft/aspire/actions/runs/456", checkRun["details_url"]!.GetValue<string>());
+        Assert.Equal(
+            $"- Verdict: `transient-infra`\n- Attempt: {attempt}\n{decision}\n" +
+            $"Analyzed run: https://github.com/microsoft/aspire/actions/runs/123 (attempt {attempt})\n\n" +
+            "Analysis run: https://github.com/microsoft/aspire/actions/runs/456\n",
+            checkRun["output"]!["summary"]!.GetValue<string>());
         var branch = await RunProcessAsync(
             "git",
             ["--no-pager", "--git-dir", "remote.git",
@@ -346,13 +387,30 @@ public sealed partial class AnalyzeCiFailurePublicationTests(ITestOutputHelper o
         Assert.NotEqual(0, result.ExitCode);
         Assert.Contains("Unable to request rerun", result.Output, StringComparison.Ordinal);
         Assert.Equal(
-            ["POST /repos/microsoft/aspire/actions/runs/123/rerun-failed-jobs", "POST /repos/microsoft/aspire/issues"],
+            ["POST /repos/microsoft/aspire/actions/runs/123/rerun-failed-jobs", "POST /repos/microsoft/aspire/issues", "POST /repos/microsoft/aspire/check-runs"],
             PublicationCalls.Where(call => !call.StartsWith("GET ", StringComparison.Ordinal)));
+        Assert.Equal("transient-infra: retry failed; see the analysis run", GetCheckRun()["output"]!["title"]!.GetValue<string>());
         var branch = await RunProcessAsync(
             "git",
             ["--no-pager", "--git-dir", "remote.git",
             "show-ref", "--verify", "--quiet", "refs/heads/memory/ci-failure-analysis"]);
         Assert.Equal(0, branch.ExitCode);
+    }
+
+    [Fact]
+    [RequiresTools(["git"])]
+    public async Task MainPublicationSucceedsWhenTheCheckRunIsRejected()
+    {
+        await WriteMainInfrastructureFixtureAsync(attempt: 1);
+        await File.WriteAllTextAsync(Path.Combine(_workspace.Path, "fail-check-run"), "");
+
+        var result = await RunSuccessfulGroupedPublicationAsync();
+
+        Assert.True(result.ExitCode == 0, result.Output);
+        Assert.Contains("::warning::Unable to create the CI failure analysis check run for ", result.Output, StringComparison.Ordinal);
+        Assert.Equal(
+            ["POST /repos/microsoft/aspire/actions/runs/123/rerun-failed-jobs", "POST /repos/microsoft/aspire/check-runs"],
+            PublicationCalls.Where(call => !call.StartsWith("GET ", StringComparison.Ordinal)));
     }
 
     [Theory]
@@ -1067,7 +1125,8 @@ public sealed partial class AnalyzeCiFailurePublicationTests(ITestOutputHelper o
         Assert.True(published.ExitCode == 0, published.Output);
         Assert.Equal(
             ["GET /repos/microsoft/aspire/pulls/42", "GET /repos/microsoft/aspire/actions/runs/123",
-                "GET /repos/microsoft/aspire/issues/42/comments?per_page=100", "POST /repos/microsoft/aspire/issues/42/comments"],
+                "GET /repos/microsoft/aspire/issues/42/comments?per_page=100", "POST /repos/microsoft/aspire/issues/42/comments",
+                "POST /repos/microsoft/aspire/check-runs"],
             PublicationCalls);
         var comment = await File.ReadAllTextAsync(Path.Combine(_workspace.Path, "pr-comment.md"));
         Assert.Contains("Mixed Failures", comment, StringComparison.Ordinal);
@@ -1264,6 +1323,9 @@ public sealed partial class AnalyzeCiFailurePublicationTests(ITestOutputHelper o
         await File.WriteAllTextAsync(summaryPath, summary.ToJsonString());
         await File.WriteAllTextAsync(Path.Combine(_workspace.Path, "fail-second-issue"), "");
     }
+
+    private JsonObject GetCheckRun()
+        => Assert.Single(PublicationMutations, request => request["path"]!.GetValue<string>() == "/repos/microsoft/aspire/check-runs")["body"]!.AsObject();
 
     private JsonObject? FindIssuePatch(string property, string value)
         => PublicationMutations.SingleOrDefault(request => request["method"]!.GetValue<string>() == "PATCH" &&
