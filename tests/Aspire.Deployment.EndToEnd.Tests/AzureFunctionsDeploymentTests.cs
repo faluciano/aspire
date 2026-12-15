@@ -2,6 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System.Diagnostics;
+using System.Reflection;
 using Aspire.Deployment.EndToEnd.Tests.Helpers;
 using Hex1b.Automation;
 using Xunit;
@@ -229,14 +230,36 @@ public sealed class AzureFunctionsDeploymentTests(ITestOutputHelper output)
             """);
     }
 
+    private static KeyValuePair<string, string>[] GetFunctionsPackageVersions()
+    {
+        const string prefix = "FunctionsDeploymentPackage.";
+        var versions = typeof(AzureFunctionsDeploymentTests).Assembly
+            .GetCustomAttributes<AssemblyMetadataAttribute>()
+            .Where(attribute => attribute.Key.StartsWith(prefix, StringComparison.Ordinal) && !string.IsNullOrEmpty(attribute.Value))
+            .Select(attribute => KeyValuePair.Create(attribute.Key[prefix.Length..], attribute.Value!))
+            .OrderBy(package => package.Key, StringComparer.Ordinal)
+            .ToArray();
+        if (versions.Length != 5)
+        {
+            throw new InvalidOperationException(
+                "The .NET Functions deployment fixture requires the five Functions package versions evaluated from Directory.Packages.props.");
+        }
+
+        return versions;
+    }
+
     private static void WriteDotnetFunctionsApp(string root)
     {
         var functions = Directory.CreateDirectory(Path.Combine(root, "dotnet-functions")).FullName;
 
-        // This runtime-created fixture intentionally sits outside the repository's central package
-        // management. Keep these versions aligned with Directory.Packages.props; restore uses the
+        // This runtime-created fixture sits outside the repository's central package management, so the test
+        // project embeds the evaluated Directory.Packages.props versions as assembly metadata. Restore uses the
         // channel-aware NuGet.config emitted by aspire init rather than adding another package source.
-        File.WriteAllText(Path.Combine(functions, "DotnetFunctions.csproj"), """
+        var packageReferences = string.Join(
+            Environment.NewLine + "    ",
+            GetFunctionsPackageVersions().Select(package =>
+                $"""<PackageReference Include="{package.Key}" Version="{package.Value}" />"""));
+        File.WriteAllText(Path.Combine(functions, "DotnetFunctions.csproj"), $$"""
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup>
                 <TargetFramework>net10.0</TargetFramework>
@@ -248,11 +271,7 @@ public sealed class AzureFunctionsDeploymentTests(ITestOutputHelper output)
               </PropertyGroup>
               <ItemGroup>
                 <FrameworkReference Include="Microsoft.AspNetCore.App" />
-                <PackageReference Include="Microsoft.Azure.Functions.Worker" Version="2.52.0" />
-                <PackageReference Include="Microsoft.Azure.Functions.Worker.Extensions.Http.AspNetCore" Version="2.1.1" />
-                <PackageReference Include="Microsoft.Azure.Functions.Worker.Extensions.Storage.Blobs" Version="6.8.2" />
-                <PackageReference Include="Microsoft.Azure.Functions.Worker.Extensions.Storage.Queues" Version="5.5.5" />
-                <PackageReference Include="Microsoft.Azure.Functions.Worker.Sdk" Version="2.1.0" />
+                {{packageReferences}}
               </ItemGroup>
               <ItemGroup>
                 <None Update="host.json">

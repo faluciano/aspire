@@ -76,6 +76,24 @@ public class AzureFunctionsV2Tests(ITestOutputHelper outputHelper)
         Assert.Contains("exactly one .csproj, .fsproj, or .vbproj", exception.Message);
     }
 
+    [Fact]
+    public async Task AddDotnetAzureFunction_RejectsExplicitWorkingDirectory()
+    {
+        using var workspace = TemporaryWorkspace.Create(outputHelper);
+        var path = AzureFunctionsTestHelpers.CreateProject(workspace.Path);
+        using var builder = TestDistributedApplicationBuilder.Create(outputHelper);
+        builder.AddDotnetAzureFunction("functions", path).WithWorkingDirectory(workspace.Path);
+        using var app = builder.Build();
+
+        var exception = await Assert.ThrowsAsync<DistributedApplicationException>(() =>
+            ExecuteBeforeStartHooksAsync(app, TestContext.Current.CancellationToken));
+
+        Assert.Equal(
+            "Azure Functions resource 'functions' does not support WithWorkingDirectory. " +
+            "The Functions host runs from the build output directory selected by the Functions SDK.",
+            exception.Message);
+    }
+
     [Theory]
     [InlineData(null, false, true, "azure-functions-with-external-build.v1")]
     [InlineData(new[] { "azure-functions" }, true, false, "azure-functions")]
@@ -777,6 +795,37 @@ public class AzureFunctionsV2Tests(ITestOutputHelper outputHelper)
             AzureFunctionsHostOptions.NormalizeSdkRunArguments(functions.Resource, "func", ["start", "--port", "7071", "--useHttps"]));
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData(8000)]
+    public async Task AddDotnetAzureFunction_ReplicasReplaceProfilePortForApplicationProxiedEndpoint(int? publicPort)
+    {
+        using var workspace = TemporaryWorkspace.Create(outputHelper);
+        var path = AzureFunctionsTestHelpers.CreateProject(workspace.Path, "--port 7071 --useHttps");
+        using var builder = TestDistributedApplicationBuilder.Create(outputHelper);
+        AzureFunctionsTestHelpers.ConfigureDebugSession(builder, ["azure-functions-with-external-build.v1"]);
+        var functions = builder.AddDotnetAzureFunction("functions", path).WithReplicas(2)
+            .WithEndpoint("https", endpoint =>
+            {
+                endpoint.IsProxied = true;
+                endpoint.Port = publicPort ?? endpoint.Port;
+            });
+        using var app = builder.Build();
+
+        await ExecuteBeforeStartHooksAsync(app, TestContext.Current.CancellationToken);
+
+        var endpoint = Assert.Single(functions.Resource.Annotations.OfType<EndpointAnnotation>());
+        Assert.True(endpoint.IsProxied);
+        Assert.Equal(publicPort ?? 7071, endpoint.Port);
+        Assert.Null(endpoint.TargetPort);
+        Assert.Equal(7071, AzureFunctionsHostOptions.GetReplicatedProfilePort(functions.Resource));
+        Assert.True(functions.Resource.HasAnnotationOfType<ExcludeLaunchProfileAnnotation>());
+        endpoint.TargetPort = 9876;
+        Assert.Equal(
+            ["--port", "9876", "--useHttps"],
+            await ArgumentEvaluator.GetArgumentListAsync(functions.Resource, app.Services));
+    }
+
     [Fact]
     public async Task AddDotnetAzureFunction_ReplicasRejectRemovedFunctionsEndpoint()
     {
@@ -795,20 +844,26 @@ public class AzureFunctionsV2Tests(ITestOutputHelper outputHelper)
             exception.Message);
     }
 
-    [Fact]
-    public async Task AddDotnetAzureFunction_ReplicasDoNotRewriteExplicitTargets()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AddDotnetAzureFunction_ReplicasDoNotRewriteExplicitTargets(bool proxied)
     {
         using var workspace = TemporaryWorkspace.Create(outputHelper);
         var path = AzureFunctionsTestHelpers.CreateProject(workspace.Path, "--port 7071");
         using var builder = TestDistributedApplicationBuilder.Create(outputHelper);
         var functions = builder.AddDotnetAzureFunction("functions", path).WithReplicas(2)
-            .WithEndpoint("http", endpoint => endpoint.TargetPort = 9090);
+            .WithEndpoint("http", endpoint =>
+            {
+                endpoint.TargetPort = 9090;
+                endpoint.IsProxied = proxied;
+            });
         using var app = builder.Build();
 
         await ExecuteBeforeStartHooksAsync(app, TestContext.Current.CancellationToken);
 
         var endpoint = Assert.Single(functions.Resource.Annotations.OfType<EndpointAnnotation>());
-        Assert.False(endpoint.IsProxied);
+        Assert.Equal(proxied, endpoint.IsProxied);
         Assert.Equal(7071, endpoint.Port);
         Assert.Equal(9090, endpoint.TargetPort);
         Assert.Null(AzureFunctionsHostOptions.GetReplicatedProfilePort(functions.Resource));
@@ -928,6 +983,36 @@ public class AzureFunctionsV2Tests(ITestOutputHelper outputHelper)
             "Azure Functions SDK RunArguments define endpoint settings that do not match the Aspire endpoint. " +
             "Configure port, HTTPS, certificate, and password options in the launch profile or AppHost instead.",
             exception.Message);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AddDotnetAzureFunction_RejectsSdkHttpsArgumentMissingFromLaunchProfile(bool replicated)
+    {
+        using var workspace = TemporaryWorkspace.Create(outputHelper);
+        var path = AzureFunctionsTestHelpers.CreateProject(workspace.Path, "--port 7071");
+        using var builder = TestDistributedApplicationBuilder.Create(outputHelper);
+        var functions = builder.AddDotnetAzureFunction("functions", path)
+            .WithEndpoint("http", endpoint => endpoint.UriScheme = "https");
+        if (replicated)
+        {
+            functions.WithReplicas(2);
+        }
+
+        using var app = builder.Build();
+        await ExecuteBeforeStartHooksAsync(app, TestContext.Current.CancellationToken);
+
+        // The endpoint is HTTPS, but only the SDK arguments request HTTPS. Removing the SDK option would leave
+        // Core Tools listening for HTTP, so the invocation is rejected instead.
+        var exception = Assert.Throws<DistributedApplicationException>(() =>
+            AzureFunctionsHostOptions.NormalizeSdkRunArguments(functions.Resource, "func", ["start", "--useHttps"]));
+
+        Assert.Equal(
+            "Azure Functions SDK RunArguments define endpoint settings that do not match the Aspire endpoint. " +
+            "Configure port, HTTPS, certificate, and password options in the launch profile or AppHost instead.",
+            exception.Message);
+        Assert.Equal(replicated ? 7071 : (int?)null, AzureFunctionsHostOptions.GetReplicatedProfilePort(functions.Resource));
     }
 
     [Fact]

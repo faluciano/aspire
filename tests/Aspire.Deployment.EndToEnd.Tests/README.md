@@ -79,11 +79,24 @@ Common quota increase requests:
 
 ### Node and .NET Azure Functions storage bindings
 
+`TypeScriptAzureFunctionsDeploymentTests.DeployNodeFunctionsWithStorageBindingsToAzureContainerApps`
+deploys a TypeScript Functions fixture from a TypeScript AppHost, without a Dockerfile or prebuilt JavaScript.
+It verifies the deployed Container App's `functionapp` kind and ingress port 80,
+then invokes an HTTP trigger that writes a blob and enqueues work using runtime
+output bindings. A queue trigger writes a second blob; an HTTP GET reads both
+through blob input bindings and checks the unique request payload. Storage
+connections use managed identity, including a custom queue connection name.
+This requires the current-build Aspire bundle, Docker, npm, Python 3, and Azure
+permissions to provision Container Apps, ACR, storage, and managed-identity role
+assignments. Run it on the Linux deployment test infrastructure; it creates real
+Azure resources and requests resource-group cleanup in a `finally` block.
+
 `AzureFunctionsDeploymentTests.DeployNodeAndDotnetFunctionsWithStorageBindingsToAzureContainerApps`
-deploys TypeScript and SDK-style .NET isolated Functions resources in one Azure
+deploys TypeScript and SDK-style .NET isolated Functions resources from a C# AppHost in one Azure
 Container Apps environment. The TypeScript fixture has no Dockerfile or prebuilt
 JavaScript. The .NET fixture is registered with `AddDotnetAzureFunction`, has no
-Dockerfile, and restores through the channel-aware `NuGet.config` and current-build
+Dockerfile, uses the Functions package versions from `Directory.Packages.props`, and
+restores through the channel-aware `NuGet.config` and current-build
 package sources created by `aspire init`; the test does not add a repository
 dependency manifest or rewrite NuGet configuration.
 

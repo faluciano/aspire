@@ -160,6 +160,13 @@ func host start --port <port>
 
 Use `WithHostStorage` to choose the Azure Storage resource used by the Functions host. If host storage is not specified, Aspire adds an implicit storage resource for the Functions runtime.
 
+When host storage is provisioned in Azure, the Functions app's identity receives the storage resource's default role
+assignments, which for `AddAzureStorage` are the Storage Blob, Queue, and Table Data Contributor roles. The implicit storage
+resource also grants Storage Account Contributor, which Blob storage bindings require on host storage. For storage selected
+with `WithHostStorage`, grant any other roles that the host and its bindings need with `WithRoleAssignments`. Explicit role
+assignments replace the storage resource's defaults for that app, so include every required role. See
+[Grant permissions to an identity](https://learn.microsoft.com/azure/azure-functions/manage-connections#grant-permissions-to-an-identity).
+
 ## Publish and deployment
 
 When a TypeScript or JavaScript Functions app does not include a `Dockerfile`, Aspire publish generates a Dockerfile that uses the official Azure Functions Node image, copies the app to `/home/site/wwwroot`, installs npm dependencies, and runs `npm run build` for TypeScript apps. After the build (or installation for JavaScript), it runs `npm prune --omit=dev` so the deployed app retains only production dependencies.
@@ -175,7 +182,8 @@ Container App Jobs.
 
 .NET isolated-worker Functions projects start Core Tools, which hosts and launches the isolated
 worker. The SDK selects the process invocation and host working directory; Aspire does not
-launch the worker directly.
+launch the worker directly. Core Tools runs the function app in its working directory, the build
+output, so `AddDotnetAzureFunction` resources reject `WithWorkingDirectory` when the AppHost starts.
 
 An IDE advertising `azure-functions-with-external-build.v1` launches the output produced by
 Aspire's coordinated build without rebuilding it. Build-only environment variables configured

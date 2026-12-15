@@ -188,20 +188,18 @@ internal static class AzureFunctionsHostOptions
                 throw new DistributedApplicationException(
                     $"Azure Functions resource '{resource.Name}' cannot replicate a fixed-port launch profile after its Functions endpoint has been removed.");
             }
-            if (!endpoint.IsProxied)
-            {
-                // Only replace the fixed listener inferred from the profile, not a
-                // different target port explicitly configured by the application.
-                if (endpoint.Port != port || endpoint.TargetPort != port)
-                {
-                    return Task.CompletedTask;
-                }
 
+            // Only replace the fixed listener inferred from the profile, not a different target port
+            // explicitly configured by the application. The application may already have enabled the
+            // proxy, for example with WithEndpoint("http", e => e.IsProxied = true), which keeps the
+            // inferred target port. DCP rejects any fixed target port for multiple replicas, so clear
+            // that one too.
+            if (endpoint.TargetPort == port && (endpoint.IsProxied || endpoint.Port == port))
+            {
                 endpoint.IsProxied = true;
                 endpoint.TargetPort = null;
             }
-
-            if (endpoint.TargetPort is not null)
+            else if (!endpoint.IsProxied || endpoint.TargetPort is not null)
             {
                 return Task.CompletedTask;
             }
@@ -263,9 +261,13 @@ internal static class AzureFunctionsHostOptions
         var endpointPort = GetReplicatedProfilePort(resource) ?? endpoint?.TargetPort ?? endpoint?.Port;
         var useHttps = string.Equals(endpoint?.UriScheme, "https", StringComparison.Ordinal);
 
+        // The SDK options matched here are removed below, so the arguments that Aspire passes to Core Tools must
+        // still supply each value. The endpoint supplies the port. HTTPS, certificate, and password options come
+        // only from the launch profile, so an SDK-only "--useHttps" would otherwise leave Core Tools serving HTTP
+        // behind an HTTPS endpoint.
         var conflicts =
             (sdkOptions.PortSpecified && (endpointPort is null || sdkOptions.Port != endpointPort)) ||
-            (sdkOptions.UseHttpsSpecified && sdkOptions.UseHttps != useHttps) ||
+            (sdkOptions.UseHttpsSpecified && (sdkOptions.UseHttps != useHttps || sdkOptions.UseHttps != launchProfileOptions.UseHttps)) ||
             (sdkOptions.CertSpecified && (!launchProfileOptions.CertSpecified || sdkOptions.Cert != launchProfileOptions.Cert)) ||
             (sdkOptions.PasswordSpecified && (!launchProfileOptions.PasswordSpecified || sdkOptions.Password != launchProfileOptions.Password));
         if (conflicts)

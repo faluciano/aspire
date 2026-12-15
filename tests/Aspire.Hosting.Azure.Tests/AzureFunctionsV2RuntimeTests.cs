@@ -17,6 +17,8 @@ using Aspire.Hosting.Utils;
 using Aspire.TestUtilities;
 using Azure.Storage.Queues;
 using Microsoft.Extensions.DependencyInjection;
+using Polly;
+using Polly.Timeout;
 
 namespace Aspire.Hosting.Azure.Tests;
 
@@ -166,6 +168,30 @@ public class AzureFunctionsV2RuntimeTests(ITestOutputHelper outputHelper)
                 return int.Parse(arguments[Array.IndexOf(arguments, "--port") + 1], CultureInfo.InvariantCulture);
             }).ToArray();
             Assert.Equal(2, ports.Distinct().Count());
+
+            // The resource health check probes the shared proxy, so it passes as soon as either host is ready, and a
+            // running process only shows that Core Tools started. Wait until each host answers on its own listener
+            // port before asserting that the proxy and both hosts serve the function.
+            using (var hostsReady = new CancellationTokenSource(TimeSpan.FromMinutes(2)))
+            {
+                var pipeline = new ResiliencePipelineBuilder()
+                    .AddRetry(new()
+                    {
+                        MaxRetryAttempts = int.MaxValue,
+                        Delay = TimeSpan.FromSeconds(1),
+                        BackoffType = DelayBackoffType.Constant,
+                        ShouldHandle = new PredicateBuilder().Handle<HttpRequestException>().Handle<TimeoutRejectedException>()
+                    })
+                    .AddTimeout(TimeSpan.FromSeconds(10))
+                    .Build();
+                await Task.WhenAll(ports.Select(port => pipeline.ExecuteAsync(async token =>
+                {
+                    using var client = new HttpClient { BaseAddress = new Uri($"http://localhost:{port}") };
+                    using var response = await client.GetAsync("/api/health", token);
+                    response.EnsureSuccessStatusCode();
+                }, hostsReady.Token).AsTask()));
+            }
+
             using var requests = new CancellationTokenSource(TimeSpan.FromMinutes(1));
             using var proxyClient = app.CreateHttpClient(functions.Resource.Name);
             Assert.Equal("replicas|", await proxyClient.GetStringAsync("/api/health", requests.Token));

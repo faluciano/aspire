@@ -452,7 +452,9 @@ The returned builder is `IResourceBuilder<AzureFunctionsResource>`, whose resour
 from `DotnetProjectResource`, not `ProjectResource`. Functions-specific fluent methods
 preserve that builder type, including `WithBuildEnvironment` followed by `WithHostStorage`
 or binding-aware `WithReference`. Do not replace the factory with ordinary `AddDotnetProject`:
-Core Tools must remain between the SDK-selected invocation and the isolated worker.
+Core Tools must remain between the SDK-selected invocation and the isolated worker. Functions
+resources also reject the `WithWorkingDirectory` method they inherit from `ExecutableResource`,
+because Core Tools runs the function app from the build output directory that the Functions SDK selects.
 
 Keep the `Aspire.Hosting.Azure.Functions` integration. Remove generated project-metadata
 references only when they have no other consumer, applying the build/test-selection guidance

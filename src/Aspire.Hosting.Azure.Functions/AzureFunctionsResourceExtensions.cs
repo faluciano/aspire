@@ -35,7 +35,8 @@ public static partial class AzureFunctionsProjectResourceExtensions
     /// Aspire builds the project and starts Azure Functions Core Tools using the project's SDK-selected
     /// invocation. C# isolated-worker projects are the validated workload. SDK-style project path resolution
     /// is shared with <c>AddDotnetProject</c>; directories must contain exactly one supported project.
-    /// File-based C# apps are not supported.
+    /// File-based C# apps are not supported. Core Tools runs from the build output directory selected by the
+    /// Functions SDK, so <c>WithWorkingDirectory</c> is not supported and fails when the application starts.
     /// </para>
     /// <para>
     /// An implicit Azure Storage resource is shared by Functions apps for host bookkeeping.
@@ -104,6 +105,7 @@ public static partial class AzureFunctionsProjectResourceExtensions
                     functionsBuilder.WithRequiredCommand("func", AzureFunctionsCoreToolsHelpLink);
                     AzureFunctionsHostOptions.ConfigureReplicas(functionsBuilder);
                     ConfigureFunctionsDebugSupport(functionsBuilder);
+                    RejectExplicitWorkingDirectory(functionsBuilder);
                 }
             },
             AzureFunctionsHostOptions.NormalizeSdkRunArguments);
@@ -116,6 +118,15 @@ public static partial class AzureFunctionsProjectResourceExtensions
     /// <param name="storage">The storage resource to use instead of implicit host storage.</param>
     /// <returns>The same Azure Functions resource builder.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="builder"/> or <paramref name="storage"/> is null.</exception>
+    /// <remarks>
+    /// When <paramref name="storage"/> is provisioned in Azure, the Functions app's identity receives its default role
+    /// assignments, which for <c>AddAzureStorage</c> are the Storage Blob, Queue, and Table Data Contributor roles. The
+    /// implicit host storage also grants Storage Account Contributor, which Blob storage bindings require on host storage.
+    /// Use <c>WithRoleAssignments</c> on the Functions resource to grant other roles that the host and its bindings need.
+    /// Explicit role assignments replace the storage resource's default role assignments for this app, so include every
+    /// required role. For the roles that each binding requires, see
+    /// <see href="https://learn.microsoft.com/azure/azure-functions/manage-connections#grant-permissions-to-an-identity">Grant permissions to an identity</see>.
+    /// </remarks>
     [AspireExport("withAzureFunctionsHostStorage", MethodName = "withHostStorage")]
     public static IResourceBuilder<AzureFunctionsResource> WithHostStorage(
         this IResourceBuilder<AzureFunctionsResource> builder,
@@ -342,6 +353,26 @@ public static partial class AzureFunctionsProjectResourceExtensions
                 && annotation.LaunchConfigurationType is FunctionsLaunchConfigurationType or KnownLaunchConfigurationTypes.Project)
             {
                 ValidateLegacyFunctionsBuildConfiguration(builder.Resource, annotation.LaunchConfigurationType, buildConfiguration);
+            }
+
+            return Task.CompletedTask;
+        });
+    }
+
+    private static void RejectExplicitWorkingDirectory(IResourceBuilder<AzureFunctionsResource> builder)
+    {
+        // Core Tools serves the function app in its working directory, which the Functions SDK sets to the build
+        // output (RunWorkingDirectory is $(OutDir)). IDE launchers always start the host there, so an explicit
+        // directory would apply only to process launches and would not run the coordinated build output.
+        // AzureFunctionsResource inherits WithWorkingDirectory from ExecutableResource, so reject it before startup.
+        builder.ApplicationBuilder.OnBeforeStart((context, _) =>
+        {
+            if (context.Model.Resources.Contains(builder.Resource)
+                && builder.Resource.Annotations.OfType<ExecutableAnnotation>().LastOrDefault() is { WorkingDirectoryExplicitlySet: true })
+            {
+                throw new DistributedApplicationException(
+                    $"Azure Functions resource '{builder.Resource.Name}' does not support WithWorkingDirectory. " +
+                    "The Functions host runs from the build output directory selected by the Functions SDK.");
             }
 
             return Task.CompletedTask;
