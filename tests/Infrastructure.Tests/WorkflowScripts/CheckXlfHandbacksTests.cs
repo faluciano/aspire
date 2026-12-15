@@ -66,6 +66,7 @@ public sealed class CheckXlfHandbacksTests : IDisposable
     [InlineData("Run 'aspire ps'", "Ejecuta 'aspire ps2'", "commands")]
     [InlineData("See https://aka.ms/aspire.", "Ve https://aka.ms/aspire.html", "URLs")]
     [InlineData("See https://aspire.dev", "Ve https://aspire.dev:8443", "URLs")]
+    [InlineData("See https://aspire.dev", "Vea https://aspire.dev@other.example", "URLs")]
     [InlineData("Hello {0}", "Hola {0} }", "unmatched brace")]
     [InlineData("Hello {0}", "Hola {0} {}", "unmatched brace")]
     [InlineData("Hello {0,5}", "Hola {0,}", "unmatched brace")]

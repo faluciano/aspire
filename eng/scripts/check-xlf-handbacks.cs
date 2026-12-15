@@ -783,8 +783,9 @@ static class Tokens
         // https://spec.commonmark.org/0.31.2/#code-spans
         ("code spans", new(@"(?<!`)(?<t>`+)(?!`)(?:[A-Za-z]*\n(?=[\s\S]*?\n\k<t>))?(?<token>(?:(?!\k<t>)[\s\S])+?)(?<!`)\k<t>(?!`)"), "(?<![A-Za-z0-9_-])", "(?![A-Za-z0-9_-])"),
         ("flags", new(@"(?<![\w-])(?<token>--[A-Za-z][A-Za-z0-9-]*)"), @"(?<![\w-])", "(?![A-Za-z0-9-])"),
-        // Sentence punctuation can follow a URL, but not when more URL text follows it.
-        ("URLs", new("""(?<token>(?<url>)https?://[^\s<>"'`“”«»\[\]]+)"""), "", "(?![A-Za-z0-9/_~%#?=&+(-]|[.:,;!][A-Za-z0-9/_~%#?=&+-])"),
+        // Sentence punctuation can follow a URL, but not when more URL text follows it. An '@'
+        // continues it too: in "https://aspire.dev@other.example" the host is other.example.
+        ("URLs", new("""(?<token>(?<url>)https?://[^\s<>"'`“”«»\[\]]+)"""), "", "(?![A-Za-z0-9/_~%#?=&+(@-]|[.:,;!][A-Za-z0-9/_~%#?=&+-])"),
         // Commands quoted in source text, for example 'aspire config list --all'. The target may
         // use language-specific quotes, so only the command itself is compared.
         ("commands", new("""(?<q>['"])(?<token>(?:aspire|dotnet|npm|npx|docker|podman|az|git|wslc)\s+(?:(?!\k<q>)[^\r\n])+)\k<q>"""), @"(?<![\w-])", @"(?![\w-])"),
