@@ -172,9 +172,16 @@ internal sealed partial class DotNetAppHostProject : IAppHostProject
     private static bool IsValidSingleFileAppHost(FileInfo candidateFile)
     {
         // Check no sibling .csproj files exist
-        var siblingCsprojFiles = candidateFile.Directory!.EnumerateFiles("*.csproj", SearchOption.TopDirectoryOnly);
-        if (siblingCsprojFiles.Any())
+        try
         {
+            if (candidateFile.Directory!.EnumerateFiles("*.csproj", SearchOption.TopDirectoryOnly).Any())
+            {
+                return false;
+            }
+        }
+        catch (Exception ex) when (AppHostCandidateValidation.IsVanished(ex, candidateFile))
+        {
+            // CanHandle is a predicate used outside validation, so it cannot throw when a candidate vanishes.
             return false;
         }
 
@@ -1505,7 +1512,8 @@ internal sealed partial class DotNetAppHostProject : IAppHostProject
         // AppHost that currently fails to build.
         return new AppHostValidationResult(
             IsValid: false,
-            IsPossiblyUnbuildable: true);
+            IsPossiblyUnbuildable: true,
+            Message: information.EvaluationDiagnostic);
     }
 
     /// <inheritdoc />
