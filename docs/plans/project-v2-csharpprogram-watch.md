@@ -1449,7 +1449,8 @@ Needs PR 1 and PR 2.
 - **Fix while landing.** Core's record of the proxy's state replaces the spike's workarounds (recognizing DCP
   snapshots by their `executable.pid` property, and keeping the proxy's state in hidden
   `dotnet-watch.transport.*` properties). A refresh of a DCP object no longer replaces core's `Starting`,
-  `Building`, or `Waiting`, which `main` allows.
+  `Building`, or `Waiting`, which `main` allows ([#23271][aspire-23271]), and the children of a container no
+  longer stay `Starting` when the container fails to start before it launches ([#23272][aspire-23272]).
 - **Tests.** `ResourceNotificationTests`, `ApplicationOrchestratorTests`, `DcpExecutorTests`, and
   `ResourceCommandAnnotationTests` additions: the projection's precedence, refreshes and stale reports,
   children, stopped events, the commands' view of the process, and the fallback when a state source's
@@ -2186,6 +2187,8 @@ projects are supported. The package is stable and follows normal versioning from
 [aspire-22852]: https://github.com/microsoft/aspire/pull/22852
 [aspire-23174]: https://github.com/microsoft/aspire/pull/23174
 [aspire-23174-u6]: https://github.com/microsoft/aspire/pull/23174#issuecomment-7640442896
+[aspire-23271]: https://github.com/microsoft/aspire/issues/23271
+[aspire-23272]: https://github.com/microsoft/aspire/issues/23272
 [hot-reload-docs]: https://aspire.dev/app-host/hot-reload-and-watch/
 [aspirewatch001]: https://aspire.dev/diagnostics/aspirewatch001/
 [aspire-support]: https://aspire.dev/support/
