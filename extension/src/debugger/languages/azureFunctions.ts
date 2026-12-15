@@ -18,6 +18,7 @@ import {
     azureFunctionsPowerShellShimArgument,
     azureFunctionsSdkEndpointConflict,
     azureFunctionsTaskExitedBeforeStartup,
+    azureFunctionsTemporaryFolderCharacters,
     azureFunctionsUnsupportedSdkInvocation,
     azureFunctionsUnsupportedTaskShell,
     azureFunctionsWorkerStartupTimedOut,
@@ -753,7 +754,7 @@ async function waitForWorkerProcessId(discovery: WorkerProcessIdDiscovery, deadl
     throw new Error(azureFunctionsWorkerStartupTimedOut(timeoutSeconds));
 }
 
-function getFuncHostCommandLine(invocation: FuncHostInvocation, args: string[]): string {
+function getFuncHostCommandLine(invocation: FuncHostInvocation, args: string[], temporaryFolder?: string): string {
     const commandArgs = ['host', 'start', ...args];
     for (const argument of [invocation.command, ...commandArgs]) {
         assertNoTerminalControlCharacters(argument);
@@ -765,9 +766,18 @@ function getFuncHostCommandLine(invocation: FuncHostInvocation, args: string[]):
         return [invocation.command, ...commandArgs].join(' ');
     }
 
+    // cmd.exe can't carry "%" or "!" (see quoteFuncHostArgument). When they come from the OS temporary folder that
+    // holds the generated worker metadata file, name that folder instead of blaming arguments the user never supplied.
+    const temporaryFolderError = temporaryFolder !== undefined && /[%!]/.test(temporaryFolder)
+        ? azureFunctionsTemporaryFolderCharacters(temporaryFolder)
+        : undefined;
     const shell = getFuncHostTaskShell();
     if (shell === 'powershell') {
-        return getPowerShellFuncHostCommandLine(invocation.command, commandArgs);
+        return getPowerShellFuncHostCommandLine(invocation.command, commandArgs, temporaryFolderError);
+    }
+
+    if (shell === 'cmd' && temporaryFolderError) {
+        throw new Error(temporaryFolderError);
     }
 
     return [invocation.command, ...commandArgs]
@@ -780,7 +790,7 @@ function quotePowerShellLiteral(value: string): string {
     return `'${value.replace(/['\u2018\u2019\u201A\u201B]/g, '$&$&')}'`;
 }
 
-function getPowerShellFuncHostCommandLine(command: string, args: string[]): string {
+function getPowerShellFuncHostCommandLine(command: string, args: string[], shimArgumentError?: string): string {
     // Tasks cross two independent boundaries: Windows' native -Command parsing and
     // PowerShell's call to func. Legacy native passing drops empty strings and consumes
     // quotes, whereas Standard passing requires the original strings. Resolve aliases
@@ -822,7 +832,7 @@ exit $ret`.split('\n').map(quotePowerShellLiteral).join(' + [char]10 + ');
         "while ($command.CommandType -eq 'Alias') { $command = $command.ResolvedCommand };",
         String.raw`$shim = $command.CommandType -eq 'Application' -and $command.Path -match '\.(cmd|bat)$';`,
         ...(args.some(argument => /[%!]/.test(argument))
-            ? [`if ($shim) { [Console]::Error.WriteLine(${quotePowerShellLiteral(azureFunctionsPowerShellShimArgument)}); exit 1 };`]
+            ? [`if ($shim) { [Console]::Error.WriteLine(${quotePowerShellLiteral(shimArgumentError ?? azureFunctionsPowerShellShimArgument)}); exit 1 };`]
             : []),
         // This preference does not exist in Windows PowerShell 5.1 or early PowerShell 7.
         '$passing = Get-Variable PSNativeCommandArgumentPassing -ValueOnly -ErrorAction SilentlyContinue;',
@@ -1276,6 +1286,7 @@ export const azureFunctionsDebuggerExtension: ResourceDebuggerExtension = {
         const jsonOutputFileArgument = getJsonOutputFileArgument(rawArgs);
         let workerProcessIdDiscovery: WorkerProcessIdDiscovery;
         let ownedJsonOutputFileArgument: string | undefined;
+        let temporaryFolder: string | undefined;
         if (jsonOutputFileArgument) {
             const jsonOutputFile = path.resolve(buildOutputPath, jsonOutputFileArgument);
             workerProcessIdDiscovery = {
@@ -1292,10 +1303,12 @@ export const azureFunctionsDebuggerExtension: ResourceDebuggerExtension = {
             // file, would otherwise change the root's directories while another host is running.
             const tempDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'aspire-functions-worker-'));
             state.ownedTempDirectory = tempDirectory;
+            temporaryFolder = path.dirname(tempDirectory);
             const jsonOutputFile = path.join(tempDirectory, 'worker-startup.json');
             workerProcessIdDiscovery = { jsonOutputFile, initialContents: '' };
             // Core Tools accepts forward slashes on Windows too. They keep a typical temp path free of characters that
-            // need task-shell quoting, which some shells can't provide (see getFuncHostCommandLine).
+            // need task-shell quoting. A temporary folder containing "%" or "!" can't be passed through cmd.exe at all;
+            // getFuncHostCommandLine reports the folder in that case.
             ownedJsonOutputFileArgument = jsonOutputFile.split(path.sep).join('/');
         }
         if (launchOptions.debug) {
@@ -1308,7 +1321,7 @@ export const azureFunctionsDebuggerExtension: ResourceDebuggerExtension = {
 
         let commandLine: string;
         try {
-            commandLine = getFuncHostCommandLine(funcHostInvocation, rawArgs);
+            commandLine = getFuncHostCommandLine(funcHostInvocation, rawArgs, temporaryFolder);
         } catch (error) {
             cleanupRun(runId);
             throw error;

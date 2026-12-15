@@ -102,6 +102,7 @@
   "aspire-vscode.strings.azureFunctionsCmdPercentArgument": "Azure Functions launch arguments containing \"%\" are not supported by cmd.exe. Configure terminal.integrated.automationProfile.windows to use PowerShell and try again.",
   "aspire-vscode.strings.azureFunctionsCmdDelayedExpansion": "Azure Functions launch arguments containing \"!\" are not supported by cmd.exe because delayed environment variable expansion may change them. Configure terminal.integrated.automationProfile.windows to use PowerShell and try again.",
   "aspire-vscode.strings.azureFunctionsPowerShellShimArgument": "Azure Functions launch arguments containing \"%\" or \"!\" cannot be preserved through a Windows .cmd or .bat shim. Remove these characters or select a Core Tools command that is not a Windows command shim.",
+  "aspire-vscode.strings.azureFunctionsTemporaryFolderCharacters": "The temporary folder \"{0}\" contains \"%\" or \"!\", which cmd.exe and Windows .cmd or .bat shims can't pass to Azure Functions Core Tools. Set the TEMP environment variable to a folder without these characters, then restart VS Code.",
   "aspire-vscode.strings.azureFunctionsInvalidProcessId": "Azure Functions returned an invalid worker process ID: {0}.",
   "aspire-vscode.strings.azureFunctionsTaskExitedBeforeStartup": "Azure Functions task exited with code {0} before startup completed.",
   "aspire-vscode.strings.azureFunctionsHostStartupTimedOut": "Timed out after {0} seconds waiting for the Azure Functions host to start on port {1}.",

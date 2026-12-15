@@ -114,6 +114,8 @@ public sealed class AzureFunctionsDeploymentTests(ITestOutputHelper output)
         WriteNodeFunctionsApp(root);
         WriteDotnetFunctionsApp(root);
 
+        // The apphost.cs that aspire init creates has no using directives, and the AppHost's implicit usings are
+        // only Aspire.Hosting and Aspire.Hosting.ApplicationModel, so types from other namespaces must be fully qualified.
         DotnetProjectDeploymentHelpers.ReplaceInFile(
             Path.Combine(root, "apphost.cs"),
             "builder.Build().Run();",
@@ -129,7 +131,7 @@ public sealed class AzureFunctionsDeploymentTests(ITestOutputHelper output)
             storage.AddQueue("dotnet-work");
 
             #pragma warning disable ASPIREAZUREFUNCTIONS001
-            builder.AddAzureFunctionsApp("node-functions", "./node-functions", AzureFunctionsLanguage.TypeScript)
+            builder.AddAzureFunctionsApp("node-functions", "./node-functions", Aspire.Hosting.Azure.AzureFunctionsLanguage.TypeScript)
                 .WithExternalHttpEndpoints()
                 .WithHostStorage(storage)
                 .WithReference(blobs)

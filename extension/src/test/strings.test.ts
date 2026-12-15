@@ -51,9 +51,14 @@ suite('utils/strings tests', () => {
         assert.strictEqual(
             packageNls['aspire-vscode.strings.azureFunctionsExternalBuildEvaluationFailed']?.replace('{0}', 'Functions.csproj'),
             locStrings.azureFunctionsExternalBuildEvaluationFailed('Functions.csproj'));
+        assert.strictEqual(
+            packageNls['aspire-vscode.strings.azureFunctionsTemporaryFolderCharacters']?.replace('{0}', 'C:\\Temp%'),
+            locStrings.azureFunctionsTemporaryFolderCharacters('C:\\Temp%'));
+        const parameterizedNames = ['azureFunctionsExternalBuildEvaluationFailed', 'azureFunctionsTemporaryFolderCharacters'];
         for (const name of ['azureFunctionsInvalidExternalBuildConfiguration', 'azureFunctionsExternalBuildEvaluationFailed',
-            'azureFunctionsUnsupportedSdkInvocation', 'azureFunctionsSdkEndpointConflict', 'azureFunctionsPowerShellShimArgument']) {
-            if (name !== 'azureFunctionsExternalBuildEvaluationFailed') {
+            'azureFunctionsUnsupportedSdkInvocation', 'azureFunctionsSdkEndpointConflict', 'azureFunctionsPowerShellShimArgument',
+            'azureFunctionsTemporaryFolderCharacters']) {
+            if (!parameterizedNames.includes(name)) {
                 assert.strictEqual(packageNls[`aspire-vscode.strings.${name}`], (locStrings as Record<string, unknown>)[name]);
             }
             assert.ok(xlf.includes(`<trans-unit id="aspire-vscode.strings.${name}">`));

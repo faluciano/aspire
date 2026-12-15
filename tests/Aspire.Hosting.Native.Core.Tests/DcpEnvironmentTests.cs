@@ -30,9 +30,11 @@ public class DcpEnvironmentTests
     {
         // The native server runs DCP executables only as processes and always requests this exclusion.
         Assert.True(DcpEnvironmentVariables.IsExcluded(name, excludeMsBuildPaths: true));
-        Assert.True(DcpEnvironmentVariables.IsExcluded(name.ToUpperInvariant(), excludeMsBuildPaths: true));
         Assert.False(DcpEnvironmentVariables.IsExcluded(name + "_EXTRA", excludeMsBuildPaths: true));
         Assert.False(DcpEnvironmentVariables.IsExcluded(name, excludeMsBuildPaths: false));
+
+        // Outside Windows, a name that differs only in case is a different variable, which the .NET CLI doesn't read.
+        Assert.Equal(OperatingSystem.IsWindows(), DcpEnvironmentVariables.IsExcluded(name.ToUpperInvariant(), excludeMsBuildPaths: true));
     }
 
     [Theory]

@@ -460,7 +460,13 @@ Keep the `Aspire.Hosting.Azure.Functions` integration. Remove generated project-
 references only when they have no other consumer, applying the build/test-selection guidance
 below. Both old factories, `AzureFunctionsProjectResource : ProjectResource`, and their fluent
 APIs retain legacy behavior and polyglot capability IDs, with non-error obsolete warnings.
-Retain them when an existing CLR contract requires the legacy type.
+Retain them when an existing CLR contract requires the legacy type. One exception: they read
+the launch profile's Core Tools options the same way as `AddDotnetAzureFunction`, including
+forms such as `-p 7071`, `--port=7071`, and explicit values like `--useHttps false`. Earlier
+releases recognized only `--port <port>` and treated any `--useHttps` as enabling HTTPS, which
+could create an endpoint that didn't match the port or scheme Core Tools used. For example,
+`--useHttps false` now produces an `http` endpoint, and `-p 7071` a fixed, non-proxied port 7071
+instead of a proxied endpoint.
 
 C# isolated-worker projects are the validated workload. The factory retains normal V2
 SDK-style project-file and directory resolution; that does not establish F#/VB Functions

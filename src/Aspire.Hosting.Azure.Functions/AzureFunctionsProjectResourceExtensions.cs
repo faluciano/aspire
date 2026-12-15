@@ -410,7 +410,10 @@ public static partial class AzureFunctionsProjectResourceExtensions
             //   -p=7071
             //   --useHttps false
             // Fclp keeps the first occurrence when an option is repeated, so the app
-            // model must use that same value when choosing the endpoint.
+            // model must use that same value when choosing the endpoint. Legacy
+            // AddAzureFunctionsProject resources parse the profile the same way: Core Tools
+            // applies these options either way, and an endpoint that disagrees with them
+            // would route traffic to a port or scheme the host doesn't listen on.
             var commandLineArgs = CommandLineArgsParser.Parse(launchProfile.LaunchProfile.CommandLineArgs ?? string.Empty);
             var endpointOptions = AzureFunctionsHostOptions.Parse(commandLineArgs);
             port = endpointOptions.Port;

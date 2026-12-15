@@ -23,8 +23,12 @@ internal static class MsBuildPathEnvironmentVariables
     /// </summary>
     public const string SuppressCapability = "build-environment-suppress.v1";
 
+    // The .NET CLI reads and exports exactly these names, and environment variable names are case-sensitive outside
+    // Windows. Match them the way the current OS does, so a distinct variable whose name differs only in case is
+    // inherited as usual. (DcpEnvironmentVariables matches its other names case-insensitively because .NET reads them
+    // as configuration keys, which ignore case.)
     public static bool IsName(string name) =>
-        Names.Contains(name, StringComparers.EnvironmentVariableName);
+        Names.Contains(name, StringComparers.CurrentOSEnvironmentVariableName);
 
     /// <summary>
     /// Determines whether the processes that Aspire starts, and Aspire's own evaluation of their build output, drop

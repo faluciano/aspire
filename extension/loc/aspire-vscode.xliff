@@ -1204,6 +1204,9 @@
     <trans-unit id="aspire-vscode.strings.attachDebuggerResourceNotFound">
       <source xml:lang="en">The selected resource is no longer available. Refresh the Aspire pane and try again.</source>
     </trans-unit>
+    <trans-unit id="aspire-vscode.strings.azureFunctionsTemporaryFolderCharacters">
+      <source xml:lang="en">The temporary folder &quot;{0}&quot; contains &quot;%&quot; or &quot;!&quot;, which cmd.exe and Windows .cmd or .bat shims can&apos;t pass to Azure Functions Core Tools. Set the TEMP environment variable to a folder without these characters, then restart VS Code.</source>
+    </trans-unit>
     <trans-unit id="aspire-vscode.strings.appHostLifecycleLaunchAlreadyClaimed">
       <source xml:lang="en">This Aspire AppHost is already starting or running. The new debug session was cancelled so only one AppHost runs.</source>
     </trans-unit>

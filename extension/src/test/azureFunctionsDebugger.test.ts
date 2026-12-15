@@ -14,7 +14,7 @@ import { DotNetService } from '../debugger/languages/dotnet';
 import { cleanupRun, registerRunCleanup } from '../debugger/runCleanupRegistry';
 import { AspireDebugSession } from '../debugger/AspireDebugSession';
 import { AspireResourceExtendedDebugConfiguration, AzureFunctionsExternalBuildLaunchConfiguration, AzureFunctionsLaunchConfiguration, EnvVar, LaunchOptions } from '../dcp/types';
-import { azureFunctionsCmdDelayedExpansion, azureFunctionsCmdPercentArgument, azureFunctionsExternalBuildEvaluationFailed, azureFunctionsInvalidExternalBuildConfiguration, azureFunctionsInvalidProcessId, azureFunctionsPowerShellShimArgument, azureFunctionsSdkEndpointConflict, azureFunctionsUnsupportedSdkInvocation, azureFunctionsUnsupportedTaskShell } from '../loc/strings';
+import { azureFunctionsCmdDelayedExpansion, azureFunctionsCmdPercentArgument, azureFunctionsExternalBuildEvaluationFailed, azureFunctionsInvalidExternalBuildConfiguration, azureFunctionsInvalidProcessId, azureFunctionsPowerShellShimArgument, azureFunctionsSdkEndpointConflict, azureFunctionsTemporaryFolderCharacters, azureFunctionsUnsupportedSdkInvocation, azureFunctionsUnsupportedTaskShell } from '../loc/strings';
 import { getSupportedCapabilities } from '../capabilities';
 import { extensionLogOutputChannel } from '../utils/logging';
 
@@ -1332,6 +1332,57 @@ ConvertTo-Json -Compress -InputObject @($args)
         sinon.assert.notCalled(buildDotNetProject);
         sinon.assert.notCalled(getDotNetTargetPath);
         sinon.assert.notCalled(vscode.tasks.executeTask as sinon.SinonStub);
+    });
+
+    for (const temporaryFolder of [path.join('/tmp', 'percent%temp'), path.join('/tmp', 'bang!temp')]) {
+        test(`reports a temporary folder that a configured cmd task shell can't pass (${path.basename(temporaryFolder)})`, async () => {
+            const projectPath = path.join('/workspace', 'FunctionsApp', 'FunctionsApp.csproj');
+            const targetPath = path.join('/workspace', 'FunctionsApp', 'bin', 'Debug', 'net10.0', 'FunctionsApp.dll');
+
+            sinon.stub(DotNetService.prototype, 'getDotNetTargetPath').resolves(targetPath);
+            sinon.stub(DotNetService.prototype, 'buildDotNetProject').resolves();
+            fsMkdtempSync.returns(path.join(temporaryFolder, 'aspire-functions-worker-test'));
+            stubTaskShell('win32', { path: 'C:\\Windows\\System32\\cmd.exe' });
+
+            await assert.rejects(
+                azureFunctionsDebuggerExtension.createDebugSessionConfigurationCallback!(
+                    createLaunchConfiguration(projectPath),
+                    [],
+                    [],
+                    createLaunchOptions(true),
+                    createDebugConfiguration(projectPath)),
+                (error: Error) => error.message === azureFunctionsTemporaryFolderCharacters(temporaryFolder));
+            sinon.assert.notCalled(vscode.tasks.executeTask as sinon.SinonStub);
+        });
+    }
+
+    test('reports a temporary folder that a Windows command shim can\'t pass for a PowerShell task shell', async () => {
+        const projectPath = path.join('/workspace', 'FunctionsApp', 'FunctionsApp.csproj');
+        const targetPath = path.join('/workspace', 'FunctionsApp', 'bin', 'Debug', 'net10.0', 'FunctionsApp.dll');
+        const temporaryFolder = path.join('/tmp', 'percent%temp');
+
+        sinon.stub(DotNetService.prototype, 'getDotNetTargetPath').resolves(targetPath);
+        sinon.stub(DotNetService.prototype, 'buildDotNetProject').resolves();
+        fsMkdtempSync.returns(path.join(temporaryFolder, 'aspire-functions-worker-test'));
+        stubTaskShell('win32', { path: 'powershell.exe' });
+
+        await azureFunctionsDebuggerExtension.createDebugSessionConfigurationCallback!(
+            createLaunchConfiguration(projectPath),
+            [],
+            [],
+            createLaunchOptions(true),
+            createDebugConfiguration(projectPath));
+
+        // A native func.exe can still receive the path, so the task starts. Only a .cmd or .bat shim stops with the
+        // message, embedded as a PowerShell literal inside the -Command argument that VS Code passes verbatim on Windows.
+        const toCommandLiteral = (message: string) => `'${message.replace(/['\u2018\u2019\u201A\u201B]/g, '$&$&')}'`
+            .replace(/(\\*)"/g, (_match: string, backslashes: string) => `${backslashes}${backslashes}\\"`);
+        const commandLine = (taskHarness.getExecutedTask()!.execution as vscode.ShellExecution).commandLine!;
+        assert.ok(commandLine.includes(`[Console]::Error.WriteLine(${toCommandLiteral(azureFunctionsTemporaryFolderCharacters(temporaryFolder))}); exit 1`));
+        assert.ok(!commandLine.includes(toCommandLiteral(azureFunctionsPowerShellShimArgument)));
+
+        cleanupRun('azure-functions-test-run');
+        taskHarness.end(0);
     });
 
     test('rejects unsafe arguments for an unsupported task shell', async () => {
