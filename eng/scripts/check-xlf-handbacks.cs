@@ -325,11 +325,15 @@ static IEnumerable<string> Validate(Entry entry)
 
     // Losing a ``` fence turns the rest of a Markdown message into code, or code into prose,
     // even when every token inside survives.
-    if (CodeBlocks(entry.Source) is { Open: false } sourceBlocks && CodeBlocks(translation) is var targetBlocks && targetBlocks != sourceBlocks)
+    var sourceBlocks = CodeBlocks(entry.Source);
+    var targetBlocks = CodeBlocks(translation);
+    if (targetBlocks.Count != sourceBlocks.Count)
     {
-        yield return targetBlocks.Count != sourceBlocks.Count
-            ? $"code blocks differ from source; expected {sourceBlocks.Count}, found {targetBlocks.Count}."
-            : "a code fence isn't closed.";
+        yield return $"code blocks differ from source; expected {sourceBlocks.Count}, found {targetBlocks.Count}.";
+    }
+    else if (targetBlocks.Open && !sourceBlocks.Open)
+    {
+        yield return "a code fence isn't closed.";
     }
 
     var sourceTags = SpectreTags(entry.Source);
@@ -554,7 +558,9 @@ static string WithoutLinkTargets(string text)
     var result = new StringBuilder(text);
     foreach (var link in LinkSpans(text).Reverse())
     {
-        result.Remove(link.Start, link.End - link.Start);
+        // Keep a title's text, which can contain commands or flags: [Docs](https://x "Use --force").
+        var title = link.Complete ? Tokens.LinkTitle.Match(text, link.Start, link.End - link.Start) : Match.Empty;
+        result.Remove(link.Start, (title.Success ? title.Index : link.End) - link.Start);
     }
 
     return result.ToString();
@@ -810,10 +816,11 @@ static class Tokens
 
     public const string IncompleteLink = " (incomplete link)";
 
-    // A Markdown link title after the destination: [Dodaj](command:x "Dodaj"), 'Dodaj' or (Dodaj).
-    // https://spec.commonmark.org/0.31.2/#link-title
-    // Titles are separated by spaces, tabs or one line ending, not other Unicode whitespace.
-    public static readonly Regex LinkTitle = new(@"[ \t\n]+(?:""(?:[^""\\]|\\.)*""|'(?:[^'\\]|\\.)*'|\((?:[^()\\]|\\.)*\))$");
+    // A quoted Markdown link title after the destination: [Dodaj](command:x "Dodaj") or 'Dodaj'.
+    // It's separated by spaces, tabs and at most one line ending, never a blank line or other
+    // Unicode whitespace. https://spec.commonmark.org/0.31.2/#link-title
+    // Parenthesized titles aren't stripped: VS Code walkthroughs don't render them as links.
+    public static readonly Regex LinkTitle = new(@"(?:[ \t]+\n?|\n)[ \t]*(?:""(?:[^""\\]|\\.)*""|'(?:[^'\\]|\\.)*')[ \t\n]*$");
 
     public static readonly Regex Brackets = new(@"\[\[|\]\]|\[(?<tag>[^\[\]\r\n]*)\]");
 }
