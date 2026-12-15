@@ -48,10 +48,10 @@ jobs:
       run_winget_installer: ${{ fromJSON(steps.select_tests.outputs.selection).run_winget_installer }}
       run_homebrew_installer: ${{ fromJSON(steps.select_tests.outputs.selection).run_homebrew_installer }}
       run_nix_package: ${{ fromJSON(steps.select_tests.outputs.selection).run_nix_package }}
+      run_xlf_handbacks: ${{ fromJSON(steps.select_tests.outputs.selection).run_xlf_handbacks }}
       run_cli_starter_validation: ${{ fromJSON(steps.select_tests.outputs.selection).run_cli_starter_validation }}
       run_native_dashboard_validation: ${{ fromJSON(steps.select_tests.outputs.selection).run_native_dashboard_validation }}
       run_resx_translator_notes: ${{ fromJSON(steps.select_tests.outputs.selection).run_resx_translator_notes }}
-      run_xlf_handbacks: ${{ fromJSON(steps.select_tests.outputs.selection).run_xlf_handbacks }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         # This job runs PR-authored code; don't leave the checkout's GITHUB_TOKEN persisted in
@@ -834,41 +834,6 @@ jobs:
     with:
       extensionVersionOverride: ${{ inputs.extensionVersionOverride }}
 
-  typescript_sdk_tests:
-    name: TypeScript SDK Unit Tests
-    needs: [setup_for_tests]
-    if: ${{ needs.setup_for_tests.outputs.run_typescript_sdk == 'true' }}
-    uses: ./.github/workflows/typescript-sdk-tests.yml
-
-  typescript_api_compat:
-    name: TypeScript API Compatibility
-    needs: [setup_for_tests]
-    if: ${{ needs.setup_for_tests.outputs.run_typescript_api_compat == 'true' }}
-    uses: ./.github/workflows/typescript-api-compat.yml
-
-  resx_translator_notes:
-    name: RESX Translator Notes
-    needs: [setup_for_tests]
-    if: ${{ github.event_name == 'pull_request' && needs.setup_for_tests.outputs.run_resx_translator_notes == 'true' }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Check changed English RESX entries
-        shell: bash
-        env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -euo pipefail
-          comparison_base=$(bash eng/github-ci/resolve-comparison-base.sh "$PR_BASE_SHA" "$PR_HEAD_SHA")
-          merge_base=$(git merge-base "$comparison_base" "$PR_HEAD_SHA")
-          ./dotnet.sh run eng/scripts/check-resx-translator-notes.cs -- --base "$merge_base" --head "$PR_HEAD_SHA"
-
   # Report-only: OneLoc handback PRs change only XLF files, and a broken translation is fixed by
   # rewording the English source string, not by blocking the handback. Findings go to warnings and
   # the job summary. The job is not a `needs` of the results gate, and continue-on-error keeps an
@@ -954,6 +919,41 @@ jobs:
               echo '```'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+
+  typescript_sdk_tests:
+    name: TypeScript SDK Unit Tests
+    needs: [setup_for_tests]
+    if: ${{ needs.setup_for_tests.outputs.run_typescript_sdk == 'true' }}
+    uses: ./.github/workflows/typescript-sdk-tests.yml
+
+  typescript_api_compat:
+    name: TypeScript API Compatibility
+    needs: [setup_for_tests]
+    if: ${{ needs.setup_for_tests.outputs.run_typescript_api_compat == 'true' }}
+    uses: ./.github/workflows/typescript-api-compat.yml
+
+  resx_translator_notes:
+    name: RESX Translator Notes
+    needs: [setup_for_tests]
+    if: ${{ github.event_name == 'pull_request' && needs.setup_for_tests.outputs.run_resx_translator_notes == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check changed English RESX entries
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          comparison_base=$(bash eng/github-ci/resolve-comparison-base.sh "$PR_BASE_SHA" "$PR_HEAD_SHA")
+          merge_base=$(git merge-base "$comparison_base" "$PR_HEAD_SHA")
+          ./dotnet.sh run eng/scripts/check-resx-translator-notes.cs -- --base "$merge_base" --head "$PR_HEAD_SHA"
 
   results:
     if: ${{ always() && github.repository == 'microsoft/aspire' }}

@@ -98,10 +98,10 @@ still select their normal validation.
 | `job:winget-installer` | `tests.yml` `prepare_winget_installer_artifacts` |
 | `job:homebrew-installer` | `tests.yml` `prepare_homebrew_installer_artifacts` |
 | `job:nix-package` | `tests.yml` `nix_package` |
+| `job:xlf-handbacks` | `tests.yml` `xlf_handbacks` — reports changed translations in `src/**/*.xlf` and `extension/loc/xlf/*.xlf` that break placeholders, markup, commands, flags, or URLs from the English source. Report-only: it always succeeds and isn't a dependency of the results gate, so OneLoc handback PRs are never blocked. |
 | `job:cli-starter-validation` | `tests.yml` `cli_starter_validation_{linux,windows,macos}_{x64,arm64}` → [`cli-starter-validation.yml`](../../.github/workflows/cli-starter-validation.yml) |
 | `job:native-dashboard-validation` | `tests.yml` `native_dashboard_validation_{linux,windows,macos}_{x64,arm64}` → [`native-dashboard-validation.yml`](../../.github/workflows/native-dashboard-validation.yml) |
 | `job:resx-translator-notes` | `tests.yml` `resx_translator_notes` — validates new or changed English RESX values against the PR merge base and real head. Infrastructure.Tests covers the checker itself. OneLoc XLF handbacks do not select this job. |
-| `job:xlf-handbacks` | `tests.yml` `xlf_handbacks` — reports changed translations in `src/**/*.xlf` and `extension/loc/xlf/*.xlf` that break placeholders, markup, commands, flags, or URLs from the English source. Report-only: it always succeeds and isn't a dependency of the results gate, so OneLoc handback PRs are never blocked. |
 | `job:deployment-e2e` | [`deployment-tests.yml`](../../.github/workflows/deployment-tests.yml) — *schedule/dispatch-only today* |
 | `DOTNET_TESTS` | every .NET test project in the PR `run-tests.yml` matrix, without non-.NET PR-gated jobs |
 | `ALL` | every selector target; PR CI runs the full PR test matrix and all PR-gated jobs, while independently scheduled, dispatched, or outerloop targets remain advisory |
