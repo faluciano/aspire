@@ -74,7 +74,9 @@ public sealed class CheckXlfHandbacksTests : IDisposable
     [InlineData("Use <b><i>text</i></b>", "Usa <b>texto</b>", "markup tags")]
     [InlineData("[bold][yellow]text[/yellow][/bold]", "[bold][yellow]texto[/bold][/yellow]", "incorrectly nested")]
     [InlineData("See [docs](https://aka.ms/aspire).", "Vea [](https://aka.ms/aspire).", "a link has no text")]
-    [InlineData("Write `[docs](https://a.test)`, or open [docs](https://b.test).", "Escribe `[docs](https://b.test)` o abre [docs](https://a.test).", "code spans")]
+    [InlineData("```bash\naspire run\n```\nThen:\n```bash\naspire stop\n```", "```bash\naspire run\n```fin\nLuego:\n```bash\naspire stop\n```", "code blocks differ from source; expected 2, found 1")]
+    [InlineData("Run:\n```bash\naspire run\n```\nDone.", "Ejecuta:\n```bash\naspire run\n    ```\nListo.", "code fences differ")]
+    [InlineData("Write `[docs](https://a.test)`, or open [docs](https://b.test).", "Escribe `[docs](https://b.test)` o abre [docs](https://a.test).", "link targets differ from source; expected ['https://b.test'], found ['https://a.test']")]
     [InlineData("Run:\n````bash\naspire run\n````\nDone.", "Ejecuta:\n````bash\naspire run\n```\nListo.", "a code fence isn't closed")]
     [InlineData("Run:\n```bash\naspire run\n```\nThen open [docs](https://aka.ms/aspire).", "Ejecuta:\n```bash\naspire run\nLuego abre [docs](https://aka.ms/aspire).", "code fences differ")]
     [RequiresTools(["git"])]
@@ -151,6 +153,13 @@ public sealed class CheckXlfHandbacksTests : IDisposable
             Unit("views.appHosts.missing", "[Add](command:aspire-vscode.add) or [Run](command:aspire-vscode.run)", "[Dodaj](command:aspire-vscode.add) lub uruchom") +
             Unit("views.appHosts.spaced", "[Add](command:aspire-vscode.add)", "[Dodaj] (polecenie : aspire-vscode.add)") +
             Unit("views.appHosts.fullWidth", "[Add](command:aspire-vscode.add)", "［追加］（command：aspire-vscode.add）") +
+            Unit("views.appHosts.duplicate", "[Add](command:aspire-vscode.add)", "[X](command:aspire-vscode.add) ［Y］（command：aspire-vscode.add）") +
+            Unit("views.appHosts.splitLabel", "[Add](command:aspire-vscode.add)", "[Do\ndaj](command:aspire-vscode.add)") +
+            Unit("views.appHosts.blankLabel", "[Add](command:aspire-vscode.add)", "[\uFEFF](command:aspire-vscode.add)") +
+            Unit("views.appHosts.jsSpace", "[Add](command:aspire-vscode.add)", "[Dodaj](polecenie\uFEFF:aspire-vscode.add)") +
+            Unit("views.appHosts.nextLine", "[Add](command:aspire-vscode.add)", "[Dodaj](polecenie\u0085:aspire-vscode.add)") +
+            Unit("views.appHosts.titled", "[Add](command:aspire-vscode.add)", "[Dodaj](command:aspire-vscode.add \"Dodaj integrację\")") +
+            Unit("views.appHosts.supplementary", "[Add](command:aspire-vscode.add)", "[Dodaj](\U00010400:aspire-vscode.add)") +
             Unit("walkthrough.docs", "[Docs](https://aka.ms/aspire) or https://aspire.dev", "[Dokumenty](https://aka.ms/aspirar) lub https://aspire.dev") +
             Unit("walkthrough.sameUrl", "[Docs](https://aka.ms/aspire) or https://aka.ms/aspire", "[Dokumenty](https://aka.ms/aspire) lub https://aka.ms/aspirar") +
             Unit("views.appHosts.loading", "Loading AppHosts...", "[Ładowanie](command:aspire-vscode.add) AppHostów...") +
@@ -161,10 +170,14 @@ public sealed class CheckXlfHandbacksTests : IDisposable
         Assert.Equal(1, result.ExitCode);
         Assert.Equal(
             [
+                $"{ExtensionCatalog}:views.appHosts.blankLabel [pl]: links don't match the English, so `yarn run localize` drops this translation and VS Code shows English.",
+                $"{ExtensionCatalog}:views.appHosts.duplicate [pl]: links don't match the English, so `yarn run localize` drops this translation and VS Code shows English.",
                 $"{ExtensionCatalog}:views.appHosts.errorWelcome [pl]: code spans missing from target: ['aspire init'].",
                 $"{ExtensionCatalog}:views.appHosts.errorWelcome [pl]: placeholders differ from source; expected ['0'], found [].",
                 $"{ExtensionCatalog}:views.appHosts.loading [pl]: link targets differ from source; expected [], found ['command:aspire-vscode.add'].",
                 $"{ExtensionCatalog}:views.appHosts.missing [pl]: links don't match the English, so `yarn run localize` drops this translation and VS Code shows English.",
+                $"{ExtensionCatalog}:views.appHosts.nextLine [pl]: links don't match the English, so `yarn run localize` drops this translation and VS Code shows English.",
+                $"{ExtensionCatalog}:views.appHosts.splitLabel [pl]: links don't match the English, so `yarn run localize` drops this translation and VS Code shows English.",
                 $"{ExtensionCatalog}:walkthrough.docs [pl]: links don't match the English, so `yarn run localize` drops this translation and VS Code shows English.",
                 $"{ExtensionCatalog}:walkthrough.sameUrl [pl]: URLs missing from target: ['https://aka.ms/aspire'].",
             ],
@@ -176,12 +189,16 @@ public sealed class CheckXlfHandbacksTests : IDisposable
     public async Task ReportsLinkDestinationsInVsCodeRuntimeStrings()
     {
         var baseline = Commit();
-        Write(ExtensionCatalog, Document(Unit("++CODE++0123abcd", "[Docs](https://aka.ms/aspire)", "[Dokumenty](https://aka.ms/aspirar)"), "pl", "bundle"));
+        Write("extension/gulpfile.js", "function restoreLinkTargets(source, translation) {}");
+        var unit = Unit("welcome", "[Add](command:aspire-vscode.add)", "[Dodaj](polecenie:aspire-vscode.add)");
+        Write(ExtensionCatalog, $"""<xliff xmlns="urn:oasis:names:tc:xliff:document:1.2" version="1.2"><file original="bundle" source-language="en" target-language="pl"><body>{unit}</body></file><file original="package" source-language="en" target-language="pl"><body>{unit}</body></file></xliff>""");
 
         var result = await RunAsync("--base", baseline);
 
         Assert.Equal(1, result.ExitCode);
-        Assert.Contains($"{ExtensionCatalog}:++CODE++0123abcd [pl]: link targets differ from source;", result.StandardError);
+        Assert.Equal(
+            $"{ExtensionCatalog}:welcome [pl]: link targets differ from source; expected ['command:aspire-vscode.add'], found ['polecenie:aspire-vscode.add'].",
+            result.StandardError.Trim());
     }
 
     [Fact]

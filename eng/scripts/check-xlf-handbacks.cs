@@ -20,6 +20,7 @@
 #:package Spectre.Console
 
 using System.Diagnostics;
+using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml;
@@ -29,7 +30,6 @@ using Spectre.Console;
 string? baseArgument = null;
 string? headArgument = null;
 var reportHandEdits = false;
-const string HandEditAdvice = "Unless this copies a OneLoc handback (for example, a backport), OneLoc will overwrite it. To get it retranslated, change the translator note, or give the string a new key with the same English.";
 for (var i = 0; i < args.Length; i++)
 {
     switch (args[i])
@@ -126,7 +126,7 @@ try
             previous.TryGetValue(key, out var old);
             if (reportHandEdits && old?.Target is not null && entry.Target is null && old.Source == entry.Source)
             {
-                Console.Error.WriteLine($"{path}:{entry.Id} [{entry.Language}]: translation was removed but its English source didn't change. {HandEditAdvice}");
+                Console.Error.WriteLine($"{path}:{entry.Id} [{entry.Language}]: translation was removed but its English source didn't change. {HandEditAdvice(path)}");
                 findings++;
                 continue;
             }
@@ -147,7 +147,7 @@ try
             // generated, so only report targets that changed to something other than the English.
             if (reportHandEdits && old is not null && old.Source == entry.Source && old.Target != entry.Target && entry.Target != entry.Source)
             {
-                Console.Error.WriteLine($"{path}:{entry.Id} [{entry.Language}]: translation changed but its English source didn't. {HandEditAdvice}");
+                Console.Error.WriteLine($"{path}:{entry.Id} [{entry.Language}]: translation changed but its English source didn't. {HandEditAdvice(path)}");
                 findings++;
             }
 
@@ -171,6 +171,14 @@ catch (Exception error) when (error is CheckException or XmlException or IOExcep
 // Renaming a RESX file renames its XLF catalogs and changes <file original>, for example
 // "../InitStrings.resx" to "../InitCommandStrings.resx". Pair a single-section catalog with its
 // renamed section so its units still compare against their previous translations.
+// In the VS Code catalogs `yarn run localize` copies note changes without marking existing
+// translations for review, so only a new key gets a string retranslated there.
+static string HandEditAdvice(string path) =>
+    "Unless this copies a OneLoc handback (for example, a backport), OneLoc will overwrite it. " +
+    (path.StartsWith("extension/", StringComparison.Ordinal)
+        ? "To get it retranslated, give the string a new key with the same English."
+        : "To get it retranslated, change the translator note, or give the string a new key with the same English.");
+
 static Dictionary<string, Entry> Renamed(Dictionary<string, Entry> previous, Dictionary<string, Entry> current)
 {
     var oldOriginals = previous.Keys.Select(key => key[..key.IndexOf('\0')]).Distinct(StringComparer.Ordinal).ToArray();
@@ -257,11 +265,15 @@ static IEnumerable<string> Validate(Entry entry)
     // drops the translation (users see English) when it can't. Keep checking the other tokens of a
     // dropped translation, since the next handback will have the same problems.
     var linksDropped = false;
+    var linksVerified = false;
     if (entry.RepairsLinkTargets)
     {
         if (VsCodeImport.RestoreLinkTargets(entry.Source, translation) is { } restored)
         {
             translation = restored;
+            // The import already compared the links VS Code renders, which allows things such as an
+            // added link title ([Dodaj](command:x "Dodaj")) that the Markdown comparison below doesn't.
+            linksVerified = VsCodeImport.HasLinks(entry.Source);
         }
         else
         {
@@ -301,7 +313,7 @@ static IEnumerable<string> Validate(Entry entry)
 
     var sourceLinks = LinkTargets(entry.Source).Order(StringComparer.Ordinal).ToArray();
     var targetLinks = LinkTargets(translation).Order(StringComparer.Ordinal).ToArray();
-    if (!linksDropped && !sourceLinks.SequenceEqual(targetLinks, StringComparer.Ordinal))
+    if (!linksDropped && !linksVerified && !sourceLinks.SequenceEqual(targetLinks, StringComparer.Ordinal))
     {
         yield return $"link targets differ from source; expected {Describe(sourceLinks)}, found {Describe(targetLinks)}.";
     }
@@ -320,9 +332,11 @@ static IEnumerable<string> Validate(Entry entry)
     {
         yield return $"code fences differ from source; expected {sourceFences}, found {targetFences}.";
     }
-    else if (FencesClosed(entry.Source) && !FencesClosed(translation))
+    else if (CodeBlocks(entry.Source) is { Open: false } sourceBlocks && CodeBlocks(translation) is var targetBlocks && targetBlocks != sourceBlocks)
     {
-        yield return "a code fence isn't closed.";
+        yield return targetBlocks.Open
+            ? "a code fence isn't closed."
+            : $"code blocks differ from source; expected {sourceBlocks.Count}, found {targetBlocks.Count}.";
     }
 
     var sourceTags = SpectreTags(entry.Source);
@@ -520,9 +534,12 @@ static bool Escaped(string text, int index)
 
 // A closing fence has at least as many backticks as its opening fence and nothing after them,
 // so "````" isn't closed by "```". https://spec.commonmark.org/0.31.2/#fenced-code-blocks
-static bool FencesClosed(string text)
+// Counting fence lines isn't enough: "```fin" can't close a block, so two blocks with the prose
+// between them become one. Count the blocks that close, and whether one is left open.
+static (int Count, bool Open) CodeBlocks(string text)
 {
     var open = 0;
+    var count = 0;
     foreach (Match fence in Tokens.Fence.Matches(text))
     {
         var length = fence.Groups["run"].Length;
@@ -533,10 +550,11 @@ static bool FencesClosed(string text)
         else if (length >= open && fence.Groups["info"].Value.Trim().Length == 0)
         {
             open = 0;
+            count++;
         }
     }
 
-    return open == 0;
+    return (count, open != 0);
 }
 
 static int EmptyLinkLabels(string text) =>
@@ -671,12 +689,20 @@ static string Git(string workspace, params string[] arguments)
 // manifest strings. Keep the two in sync; the checker only uses this when that function exists.
 static class VsCodeImport
 {
+    // JavaScript's \s, which differs from .NET's (JS includes U+FEFF and excludes U+0085).
+    // https://tc39.es/ecma262/#sec-white-space
+    private const string Space = @"[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]";
+    private const string NotSpaceOrParen = @"[^)\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]";
+    private static readonly char[] s_spaceChars = "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff".ToCharArray();
+
     // VS Code's parseLinkedText regex (src/vs/base/common/linkedText.ts), applied per line.
-    private static readonly Regex s_rendered = new("""\[([^\]]+)\]\(((?:https?://|command:|file:)[^\)\s]+)(?: (["'])(.+?)(\3))?\)""", RegexOptions.IgnoreCase);
+    private static readonly Regex s_rendered = new($$"""\[([^\]]+)\]\(((?:https?://|command:|file:){{NotSpaceOrParen}}+)(?: (["'])([^\n\r\u2028\u2029]+?)(\3))?\)""", RegexOptions.IgnoreCase);
 
     // Repair candidates also accept full-width brackets and whitespace before '(', for example
     // "[Dodaj] (polecenie:aspire-vscode.add)" or "［追加］（command：aspire-vscode.add）".
-    private static readonly Regex s_candidate = new(@"[\[［]((?:[^\[\]［］\n]|［[^\[\]［］\n]*］)*?)[\]］]\s*[(（]([^()（）\[\]\n]*)[)）]");
+    private static readonly Regex s_candidate = new(@"[\[［]((?:[^\[\]［］\n]|［[^\[\]［］\n]*］)*?)[\]］]" + Space + @"*[(（]([^()（）\[\]\n]*)[)）]");
+
+    public static bool HasLinks(string source) => Rendered(source).Length > 0;
 
     public static string? RestoreLinkTargets(string source, string translation)
     {
@@ -710,13 +736,13 @@ static class VsCodeImport
     private static string[] Rendered(string text) =>
         text.Split('\n')
             .SelectMany(line => s_rendered.Matches(line))
-            .Select(match => match.Groups[1].Value.Trim().Length == 0 ? $"blank:{match.Groups[2].Value}" : match.Groups[2].Value)
+            .Select(match => match.Groups[1].Value.Trim(s_spaceChars).Length == 0 ? $"blank:{match.Groups[2].Value}" : match.Groups[2].Value)
             .Order(StringComparer.Ordinal)
             .ToArray();
 
     private static bool Matches(string candidate, string target)
     {
-        var normalized = Regex.Replace(candidate, @"[\s：]", match => match.Value == "：" ? ":" : "");
+        var normalized = Regex.Replace(candidate, $"{Space}|：", match => match.Value == "：" ? ":" : "");
         if (normalized == target)
         {
             return true;
@@ -724,8 +750,14 @@ static class VsCodeImport
 
         // A translated or reformatted scheme ("polecenie:", "command\u00a0:", "command：") followed
         // by the exact command ID.
+        // JavaScript's /[\p{L}\p{M}-]/u matches code points, so check the scheme rune by rune
+        // to accept supplementary letters such as U+10400.
+        var scheme = Regex.Match(candidate, $@"^{Space}*(?<scheme>[^:：]+?){Space}*[:：]");
         return target.StartsWith("command:", StringComparison.Ordinal)
-            && Regex.IsMatch(candidate, @"^\s*[\p{L}\p{M}-]+\s*[:：]")
+            && scheme.Success
+            && scheme.Groups["scheme"].Value.EnumerateRunes().All(rune => rune.Value == '-' || Rune.GetUnicodeCategory(rune) is
+                UnicodeCategory.UppercaseLetter or UnicodeCategory.LowercaseLetter or UnicodeCategory.TitlecaseLetter or UnicodeCategory.ModifierLetter or UnicodeCategory.OtherLetter or
+                UnicodeCategory.NonSpacingMark or UnicodeCategory.SpacingCombiningMark or UnicodeCategory.EnclosingMark)
             && normalized[(normalized.IndexOf(':') + 1)..] == target["command:".Length..];
     }
 }
@@ -771,7 +803,8 @@ static class Tokens
     ];
 
     // An opening or closing ``` (or longer) fence line in Markdown, for example "```bash" or "````".
-    public static readonly Regex Fence = new(@"^[ \t]*(?<run>```+)(?<info>[^\r\n]*)", RegexOptions.Multiline);
+    // A fence can be indented by up to three spaces; with four it's indented code, not a fence.
+    public static readonly Regex Fence = new(@"^ {0,3}(?<run>```+)(?<info>[^\r\n]*)", RegexOptions.Multiline);
 
     public static readonly Regex Brackets = new(@"\[\[|\]\]|\[(?<tag>[^\[\]\r\n]*)\]");
 }
