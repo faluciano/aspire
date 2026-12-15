@@ -215,6 +215,8 @@ public sealed partial class AnalyzeCiFailurePublicationTests(ITestOutputHelper o
     [InlineData("retry")]
     [InlineData("existing")]
     [InlineData("closed")]
+    // A newer attempt owns the outcome, so a "skipped" check run must not hide its decision.
+    [InlineData("superseded")]
     [InlineData("code-issue")]
     [RequiresTools(["git"])]
     public async Task PullRequestPublicationRetriesOrReportsWithoutWritingSharedState(string scenario)
@@ -230,6 +232,10 @@ public sealed partial class AnalyzeCiFailurePublicationTests(ITestOutputHelper o
         if (scenario == "closed")
         {
             await File.WriteAllTextAsync(Path.Combine(_workspace.Path, "pr-closed"), "");
+        }
+        if (scenario == "superseded")
+        {
+            await File.WriteAllTextAsync(Path.Combine(_workspace.Path, "pr-run-attempt"), "2");
         }
         if (scenario == "code-issue")
         {
@@ -263,12 +269,13 @@ public sealed partial class AnalyzeCiFailurePublicationTests(ITestOutputHelper o
         {
             "shadow" => [],
             "closed" => [lookups[0], checkRun],
+            "superseded" => lookups,
             "retry" => [.. lookups, rerun, commentLookup, createComment, checkRun],
             "existing" => [.. lookups, rerun, commentLookup, "PATCH /repos/microsoft/aspire/issues/comments/99", checkRun],
             _ => [.. lookups, commentLookup, createComment, checkRun],
         };
         Assert.Equal(expected, calls);
-        if (scenario != "shadow")
+        if (scenario is not ("shadow" or "superseded"))
         {
             var output = GetCheckRun()["output"]!;
             Assert.Equal(
@@ -354,7 +361,7 @@ public sealed partial class AnalyzeCiFailurePublicationTests(ITestOutputHelper o
         }
         var decision = retried
             ? $"- Decision: retried failed jobs (retry {attempt} of 2)\n- Causes: not recorded until the run is no longer retried\n"
-            : "- Decision: not retried: The failed jobs were already retried automatically 2 times.\n- Causes: recorded in history and cause issues\n" +
+            : "- Decision: not retried: The failed jobs were already retried 2 times.\n- Causes: recorded in history and cause issues\n" +
                 "- Cause issue: https://github.com/microsoft/aspire/issues/77\n";
         var summary = await File.ReadAllTextAsync(Path.Combine(_workspace.Path, "step-summary"));
         Assert.Contains(decision, summary, StringComparison.Ordinal);
@@ -386,12 +393,10 @@ public sealed partial class AnalyzeCiFailurePublicationTests(ITestOutputHelper o
         var result = await RunSuccessfulGroupedPublicationAsync();
 
         Assert.True(result.ExitCode == 0, result.Output);
-        Assert.Equal(
-            ["POST /repos/microsoft/aspire/check-runs"],
-            PublicationCalls.Where(call => !call.StartsWith("GET ", StringComparison.Ordinal)));
+        Assert.All(PublicationCalls, call => Assert.StartsWith("GET ", call, StringComparison.Ordinal));
         Assert.Contains(
-            "- Decision: retry skipped: run attempt advanced from 1 to 2\n- Causes: not recorded because the run attempt is superseded\n\n",
-            GetCheckRun()["output"]!["summary"]!.GetValue<string>(),
+            "- Decision: retry skipped: run attempt advanced from 1 to 2\n- Causes: not recorded because the run attempt is superseded\n",
+            await File.ReadAllTextAsync(Path.Combine(_workspace.Path, "step-summary")),
             StringComparison.Ordinal);
         var branch = await RunProcessAsync(
             "git",
@@ -414,7 +419,7 @@ public sealed partial class AnalyzeCiFailurePublicationTests(ITestOutputHelper o
         Assert.Equal(
             ["POST /repos/microsoft/aspire/actions/runs/123/rerun-failed-jobs", "POST /repos/microsoft/aspire/issues", "POST /repos/microsoft/aspire/check-runs"],
             PublicationCalls.Where(call => !call.StartsWith("GET ", StringComparison.Ordinal)));
-        Assert.Equal("transient-infra: retry failed; see the analysis run", GetCheckRun()["output"]!["title"]!.GetValue<string>());
+        Assert.Equal("transient-infra: retry not completed; see the analysis run", GetCheckRun()["output"]!["title"]!.GetValue<string>());
         Assert.Contains("- Cause issue: https://github.com/microsoft/aspire/issues/77\n", GetCheckRun()["output"]!["summary"]!.GetValue<string>(), StringComparison.Ordinal);
         var branch = await RunProcessAsync(
             "git",

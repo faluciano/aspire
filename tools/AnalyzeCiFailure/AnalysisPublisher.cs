@@ -93,7 +93,8 @@ internal sealed partial class AnalysisPublisher
     /// History and cause issues track failures that automatic retries don't fix, so a retried run defers them to the
     /// analysis of its next attempt. A run that isn't retried records them now when the verdict isn't retryable, the
     /// retry budget is spent, or main moved and the newer commit's CI supersedes it. An attempt superseded by a newer
-    /// attempt of the same run, such as a manual rerun, records nothing because the newer attempt owns the outcome.
+    /// attempt of the same run, such as a manual rerun, records nothing and creates no check run, because the newer
+    /// attempt's analysis owns the outcome.
     /// </remarks>
     private async Task PublishMainWithRetryAsync(ValidatedAnalysis analysis, CancellationToken cancellationToken)
     {
@@ -106,26 +107,39 @@ internal sealed partial class AnalysisPublisher
         }
         catch (Exception) when (!cancellationToken.IsCancellationRequested)
         {
-            // The rerun may not have started, so record the causes before failing the job visibly. If it did start, the
-            // next attempt records the same run again, which updates these entries instead of duplicating them.
+            // The staleness checks or the rerun request failed, so the rerun may not have started. Record the causes
+            // before failing the job visibly. If the rerun did start, the next attempt's analysis records the same run
+            // again, and history keeps one occurrence per run, so its cause issues get no duplicate rows.
             var recordedIssueUrls = await PublishMainAsync(analysis, cancellationToken);
             await RecordMainDecisionAsync(
-                analysis, "retry failed; see the analysis run", "recorded in history and cause issues", recordedIssueUrls, cancellationToken);
+                analysis,
+                "retry not completed; see the analysis run",
+                "recorded in history and cause issues",
+                recordedIssueUrls,
+                superseded: false,
+                cancellationToken);
             throw;
         }
 
         var issueUrls = retry.RecordCauses ? await PublishMainAsync(analysis, cancellationToken) : null;
-        var causes = issueUrls is not null
-            ? "recorded in history and cause issues"
-            : retry.Retried ? "not recorded until the run is no longer retried" : "not recorded because the run attempt is superseded";
-        await RecordMainDecisionAsync(analysis, retry.Description, causes, issueUrls, cancellationToken);
+        var causes = issueUrls is not null ? "recorded in history and cause issues"
+            : retry.Retried ? "not recorded until the run is no longer retried"
+            : retry.Superseded ? "not recorded because the run attempt is superseded"
+            : "not recorded because the run is not a current main CI failure";
+        await RecordMainDecisionAsync(analysis, retry.Description, causes, issueUrls, retry.Superseded, cancellationToken);
     }
 
     /// <param name="issueUrls">The cause issues created or updated, or <see langword="null"/> when causes weren't recorded.</param>
+    /// <param name="superseded">Whether a newer attempt's analysis owns the outcome, so no check run is created.</param>
     private async Task RecordMainDecisionAsync(
-        ValidatedAnalysis analysis, string decision, string causes, IReadOnlyList<string>? issueUrls, CancellationToken cancellationToken)
+        ValidatedAnalysis analysis,
+        string decision,
+        string causes,
+        IReadOnlyList<string>? issueUrls,
+        bool superseded,
+        CancellationToken cancellationToken)
     {
-        var markdown = AnalysisCheckRun.FormatDecision(
+        var markdown = FormatDecision(
             analysis,
             decision,
             [
@@ -133,7 +147,10 @@ internal sealed partial class AnalysisPublisher
                 .. (issueUrls ?? []).Select(url => $"- Cause issue: {url}"),
             ]);
         await GitHubActionsIntegration.AppendStepSummaryAsync("### Main CI failure decision\n\n" + markdown, cancellationToken);
-        await AnalysisCheckRun.CreateAsync(_github, _diagnostics, analysis, decision, markdown, cancellationToken);
+        if (!superseded)
+        {
+            await AnalysisCheckRun.CreateAsync(_github, _diagnostics, analysis, decision, markdown, cancellationToken);
+        }
     }
 
     /// <summary>Records the causes in history and cause issues, and returns the URLs of the issues created or updated.</summary>
@@ -191,12 +208,13 @@ internal sealed partial class AnalysisPublisher
             reason = decision.Reason,
             mode = enforced ? "enforce" : "shadow",
         });
-        var described = decision.Retry
-            ? $"retry failed jobs (retry {decision.RetryNumber.ToString(System.Globalization.CultureInfo.InvariantCulture)} of {CiRetryPolicy.MaxPullRequestRetries.ToString(System.Globalization.CultureInfo.InvariantCulture)})"
-            : $"post the final report without retrying: {decision.Reason}";
+        string Describe(bool applied) => decision.Retry
+            ? CiRetryPolicy.DescribeRetry(RunScope.PullRequest, decision.RetryNumber, applied)
+            : $"{(applied ? "posted" : "post")} the final report without retrying: {decision.Reason}";
+        var described = Describe(applied: false);
         await GitHubActionsIntegration.AppendStepSummaryAsync(
             "### Pull request CI failure decision\n\n" +
-            AnalysisCheckRun.FormatDecision(analysis, described, [$"- Mode: {(enforced ? "enforce" : "shadow")}"]),
+            FormatDecision(analysis, described, [$"- Mode: {(enforced ? "enforce" : "shadow")}"]),
             cancellationToken);
         if (!enforced)
         {
@@ -216,9 +234,14 @@ internal sealed partial class AnalysisPublisher
         var effects = new PullRequestEffects(_github, _diagnostics);
         if (await effects.GetStaleReasonAsync(run) is { } stale)
         {
-            _diagnostics.Receipt("pr-effects", "skipped", new { reason = "stale", detail = stale });
-            AnalysisCommandContext.Output.WriteLine($"::notice::Skipping retry and comment for {bundle.Run.Url} attempt={bundle.Run.Attempt}: {Display(stale)}.");
-            await RecordPullRequestDecisionAsync(analysis, $"skipped retry and comment: {stale}", commentUrl: null, cancellationToken);
+            _diagnostics.Receipt("pr-effects", "skipped", new { reason = "stale", detail = stale.Description, superseded = stale.Superseded });
+            AnalysisCommandContext.Output.WriteLine($"::notice::Skipping retry and comment for {bundle.Run.Url} attempt={bundle.Run.Attempt}: {Display(stale.Description)}.");
+            // A newer attempt, including one this run's own retry started before a duplicate dispatch arrived, records
+            // its own decision. A "skipped" check run created now would hide that decision in GitHub's latest-check view.
+            if (!stale.Superseded)
+            {
+                await RecordPullRequestDecisionAsync(analysis, $"skipped retry and comment: {stale.Description}", commentUrl: null, cancellationToken);
+            }
             return;
         }
         cancellationToken.ThrowIfCancellationRequested();
@@ -231,11 +254,7 @@ internal sealed partial class AnalysisPublisher
                 PrCommentRenderer.RenderRetry(report, analysis.Evidence.Jobs, run.RunUrl, PrCommentDetails.From(analysis, ""), decision.RetryNumber),
                 AttemptOutcome.Retried,
                 report.Verdict);
-            await RecordPullRequestDecisionAsync(
-                analysis,
-                $"retried failed jobs (retry {decision.RetryNumber.ToString(System.Globalization.CultureInfo.InvariantCulture)} of {CiRetryPolicy.MaxPullRequestRetries.ToString(System.Globalization.CultureInfo.InvariantCulture)})",
-                commentUrl,
-                cancellationToken);
+            await RecordPullRequestDecisionAsync(analysis, Describe(applied: true), commentUrl, cancellationToken);
         }
         else
         {
@@ -248,7 +267,7 @@ internal sealed partial class AnalysisPublisher
                     PrCommentDetails.From(analysis, "**Not retried automatically**: " + decision.Reason)),
                 AttemptOutcome.Reported,
                 report.Verdict);
-            await RecordPullRequestDecisionAsync(analysis, $"posted the final report without retrying: {decision.Reason}", commentUrl, cancellationToken);
+            await RecordPullRequestDecisionAsync(analysis, Describe(applied: true), commentUrl, cancellationToken);
         }
     }
 
@@ -258,8 +277,26 @@ internal sealed partial class AnalysisPublisher
             _diagnostics,
             analysis,
             decision,
-            AnalysisCheckRun.FormatDecision(analysis, decision, commentUrl is null ? [] : [$"- PR comment: {commentUrl}"]),
+            FormatDecision(analysis, decision, commentUrl is null ? [] : [$"- PR comment: {commentUrl}"]),
             cancellationToken);
+
+    /// <summary>Formats the decision lines shared by step summaries and check run summaries.</summary>
+    private static string FormatDecision(ValidatedAnalysis analysis, string decision, IEnumerable<string> details)
+    {
+        var lines = new List<string>
+        {
+            $"- Verdict: `{EnumText(analysis.Report.Verdict!.Value)}`",
+            $"- Attempt: {analysis.Bundle.Run.Attempt.ToString(System.Globalization.CultureInfo.InvariantCulture)}",
+            $"- Decision: {decision}",
+        };
+        lines.AddRange(details);
+        if (analysis.Summary is { } summary)
+        {
+            lines.Add($"- Summary: {MarkdownFormatting.CodeSpan(summary)}");
+        }
+
+        return string.Join('\n', lines) + "\n";
+    }
 
     private List<PreparedCause> PrepareCauses(ValidatedAnalysis analysis, JsonNode runId, CauseHistoryStore store)
     {
